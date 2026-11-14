@@ -952,11 +952,14 @@ class ChronosDomainRepository:
             }
             if reason:
                 update_data["notes"] = reason
+            # Only an ACTIVE hold can be released; a second release must not
+            # mutate the record or emit a duplicate audit entry.
             res = (
                 self.db.table("legal_holds")
                 .update(update_data)
                 .eq("hold_id", hold_id)
                 .eq("tenant_id", tenant_id)
+                .eq("status", "ACTIVE")
                 .execute()
             )
             updated = res.data[0] if res.data else None

@@ -194,6 +194,21 @@ class MockTableQueryBuilder:
     def execute(self) -> MockResponse:
         table_rows = self.store.setdefault(self.table_name, [])
 
+        def matches_all_filters(row: Dict[str, Any]) -> bool:
+            if not all(row.get(col) == val for col, val in self._filters):
+                return False
+            if not all(row.get(col) is not None and row.get(col) >= val for col, val in self._gte_filters):
+                return False
+            if not all(row.get(col) is not None and str(row.get(col)) > str(val) for col, val in self._gt_filters):
+                return False
+            if not all(row.get(col) is not None and row.get(col) <= val for col, val in self._lte_filters):
+                return False
+            if not all(row.get(col) is not None and str(row.get(col)) < str(val) for col, val in self._lt_filters):
+                return False
+            if not all(row.get(col) in vals for col, vals in self._in_filters):
+                return False
+            return True
+
         if self._pending_insert is not None:
             saved = []
             for r in self._pending_insert:
@@ -218,8 +233,7 @@ class MockTableQueryBuilder:
         if self._pending_update is not None:
             updated_rows = []
             for row in table_rows:
-                matches = all(row.get(col) == val for col, val in self._filters)
-                if matches:
+                if matches_all_filters(row):
                     row.update(self._pending_update)
                     updated_rows.append(row)
             self._pending_update = None
@@ -323,8 +337,7 @@ class MockTableQueryBuilder:
             remaining = []
             deleted = []
             for row in table_rows:
-                matches = all(row.get(col) == val for col, val in self._filters)
-                if matches:
+                if matches_all_filters(row):
                     deleted.append(row)
                 else:
                     remaining.append(row)
