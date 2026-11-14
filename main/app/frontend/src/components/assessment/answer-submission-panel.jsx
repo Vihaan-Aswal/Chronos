@@ -68,10 +68,10 @@ export default function AnswerSubmissionPanel({
       const list = await fetchMySubmissions(sessionId, token);
       if (isMountedRef.current) {
         setSubmissions(list || []);
-        // If there is a draft in history and typedContent is empty, populate it
+        // Populate the editor from a stored draft only when it is still empty.
         const draft = (list || []).find((s) => s.status === "DRAFT" && s.typed_content);
-        if (draft && !typedContent) {
-          setTypedContent(draft.typed_content);
+        if (draft) {
+          setTypedContent((current) => current || draft.typed_content);
           if (draft.submitted_at) {
             setDraftSavedAt(new Date(draft.submitted_at).toLocaleTimeString());
           }
@@ -82,7 +82,7 @@ export default function AnswerSubmissionPanel({
     } finally {
       if (isMountedRef.current) setLoadingSubmissions(false);
     }
-  }, [sessionId, token, typedContent]);
+  }, [sessionId, token]);
 
   useEffect(() => {
     isMountedRef.current = true;

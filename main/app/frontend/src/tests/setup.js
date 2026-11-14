@@ -28,4 +28,38 @@ if (typeof window !== "undefined") {
   if (!globalThis.fetch) {
     globalThis.fetch = vi.fn();
   }
+
+  // jsdom lacks Web Animations; several decorative layers call .animate().
+  if (!Element.prototype.animate) {
+    Element.prototype.animate = () => ({
+      cancel: vi.fn(),
+      finish: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      finished: Promise.resolve(),
+      onfinish: null,
+    });
+  }
+
+  if (!window.IntersectionObserver) {
+    window.IntersectionObserver = class IntersectionObserver {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    };
+  }
+
+  // jsdom does not implement the <dialog> modal API.
+  if (typeof HTMLDialogElement !== "undefined") {
+    if (!HTMLDialogElement.prototype.showModal) {
+      HTMLDialogElement.prototype.showModal = function showModal() {
+        this.open = true;
+      };
+    }
+    if (!HTMLDialogElement.prototype.close) {
+      HTMLDialogElement.prototype.close = function close() {
+        this.open = false;
+      };
+    }
+  }
 }
