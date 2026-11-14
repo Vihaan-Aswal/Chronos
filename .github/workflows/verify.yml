@@ -43,26 +43,7 @@ jobs:
       - name: Coverage summary
         if: always()
         working-directory: main/app/backend
-        run: |
-          .venv/bin/python - <<'PY' >> "$GITHUB_STEP_SUMMARY"
-          import json, pathlib
-          path = pathlib.Path("coverage.json")
-          if not path.exists():
-              print("coverage.json missing"); raise SystemExit
-          data = json.loads(path.read_text())
-          groups = {}
-          for name, info in data["files"].items():
-              top = name.split("/")[0].split("\\")[0]
-              g = groups.setdefault(top, [0, 0])
-              g[0] += info["summary"]["num_statements"]
-              g[1] += info["summary"]["missing_lines"]
-          print("### Backend coverage by directory\n")
-          print("| directory | covered | statements | % |")
-          print("|---|---|---|---|")
-          for top, (total, missing) in sorted(groups.items()):
-              pct = 100 * (total - missing) / total if total else 100
-              print(f"| {top} | {total-missing} | {total} | {pct:.1f}% |")
-          PY
+        run: .venv/bin/python ../../../scripts/backend-coverage-summary.py coverage.json >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
