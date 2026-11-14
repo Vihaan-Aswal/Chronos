@@ -24,7 +24,13 @@ npm run verify:visual   # opt-in visual regression (RUN_VISUAL=1)
 ```
 
 `scripts/verify.mjs` detects the backend virtualenv (`main/app/backend/.venv`)
-and falls back to the system Python.
+and falls back to the system Python. It installs frontend dependencies only
+when `node_modules` is missing (or in CI), so a local rerun does not churn the
+tree while a dev server holds `esbuild.exe` open.
+
+Current totals: **689 backend tests** (7 deselected integration), **216 frontend
+unit/integration tests**, **66 Playwright tests**. Frontend coverage: **82.4%
+lines / 71.4% branches**. Backend coverage: **87.7% lines / 86.2% branches**.
 
 ## Backend
 

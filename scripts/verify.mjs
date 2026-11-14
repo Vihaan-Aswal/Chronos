@@ -76,7 +76,10 @@ const target = process.argv[2] ?? "all";
 
 async function main() {
   if (target === "all") {
-    if (process.env.SKIP_INSTALL !== "1") await run(...steps.build[0]);
+    // A clean clone has no node_modules; a local rerun should not churn it
+    // (and Windows locks esbuild.exe while Vite is running).
+    const needsInstall = !existsSync(path.join(frontend, "node_modules")) || process.env.CI;
+    if (needsInstall) await run(...steps.build[0]);
     await run(...steps.backend[0]);
     for (const step of steps.frontend) await run(...step);
     await run(...steps.e2e[0]);
