@@ -91,6 +91,10 @@ jobs:
       - run: npm run build
       - name: Unit + integration coverage
         run: npx vitest run --coverage
+      - name: Coverage summary
+        if: always()
+        working-directory: main/app/frontend
+        run: node ../../../scripts/coverage-summary.mjs coverage/coverage-final.json >> "$GITHUB_STEP_SUMMARY"
       - name: Upload coverage
         if: always()
         uses: actions/upload-artifact@v4

@@ -54,15 +54,19 @@ const steps = {
 
 function run(command, args, cwd) {
   return new Promise((resolve, reject) => {
-    console.log(`\n▶ ${command} ${args.join(" ")}  (${path.relative(root, cwd) || "."})`);
-    const child = spawn(command, args, {
+    const quote = (value) => (/\s/.test(value) ? `"${value}"` : value);
+    const line = [command, ...args].map(quote).join(" ");
+    console.log(`\n▶ ${line}  (${path.relative(root, cwd) || "."})`);
+    const child = spawn(line, {
       cwd,
-      stdio: "inherit",
-      shell: isWindows,
+      stdio: ["ignore", "pipe", "pipe"],
+      shell: true,
       env: { ...process.env, CI: process.env.CI ?? "" },
     });
+    child.stdout.on("data", (chunk) => process.stdout.write(chunk));
+    child.stderr.on("data", (chunk) => process.stderr.write(chunk));
     child.on("exit", (code) =>
-      code === 0 ? resolve() : reject(new Error(`${command} ${args.join(" ")} exited with ${code}`)),
+      code === 0 ? resolve() : reject(new Error(`${line} exited with ${code}`)),
     );
     child.on("error", reject);
   });
