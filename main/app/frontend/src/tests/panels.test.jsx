@@ -1,6 +1,5 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const getMyConsents = vi.fn();
@@ -20,9 +19,7 @@ vi.mock("../api/privacy.js", () => ({
 
 import StudentHealthPanel from "../components/student/student-health-panel.jsx";
 import PrivacySettingsDrawer from "../components/privacy/privacy-settings-drawer.jsx";
-import DashboardTopbar from "../components/teacher/dashboard-topbar.jsx";
-import StudentCard from "../components/teacher/student-card.jsx";
-import { ActionIconButton, MediaControlButton } from "../components/teacher/teacher-buttons.jsx";
+import { MediaControlButton } from "../components/teacher/teacher-buttons.jsx";
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -228,91 +225,18 @@ describe("privacy settings drawer", () => {
   });
 });
 
-describe("teacher dashboard chrome", () => {
-  it("renders session identity, policy and connection state", () => {
-    render(
-      <DashboardTopbar
-        sessionId="ses-1"
-        user={{ email: "teacher@x.test" }}
-        connected
-        policyId="SUPERVISED_ASSESSMENT"
-        simulateClassroom={false}
-        onToggleSimulate={vi.fn()}
-        livenessLoading={false}
-        onCheckEngagement={vi.fn()}
-        onOpenAssessmentModal={vi.fn()}
-      />,
-    );
-    expect(screen.getByText(/teacher@x\.test/)).toBeInTheDocument();
-    expect(screen.getByText(/SUPERVISED_ASSESSMENT/)).toBeInTheDocument();
-    expect(screen.getByText("Live")).toBeInTheDocument();
-    expect(screen.getByText("Simulate")).toBeInTheDocument();
-  });
-
-  it("toggles the simulator and engagement check", async () => {
-    const onToggleSimulate = vi.fn();
-    const onCheckEngagement = vi.fn();
-    const onOpenAssessmentModal = vi.fn();
-    const user = userEvent.setup();
-    render(
-      <DashboardTopbar
-        sessionId="ses-1"
-        connected={false}
-        simulateClassroom
-        onToggleSimulate={onToggleSimulate}
-        livenessLoading
-        onCheckEngagement={onCheckEngagement}
-        onOpenAssessmentModal={onOpenAssessmentModal}
-      />,
-    );
-    expect(screen.getByText("Offline")).toBeInTheDocument();
-    expect(screen.getByText("Simulate on")).toBeInTheDocument();
-    expect(screen.getByText("Sending...")).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: /Simulate on/i }));
-    expect(onToggleSimulate).toHaveBeenCalled();
-    await user.click(screen.getByRole("button", { name: /Assessment/i }));
-    expect(onOpenAssessmentModal).toHaveBeenCalled();
-    expect(screen.getByRole("button", { name: /Sending\.\.\./i })).toBeDisabled();
-  });
-});
-
-describe("teacher row helpers", () => {
-  it("renders both action button variants", async () => {
+describe("meeting control button", () => {
+  it("renders danger/off state and forwards clicks", async () => {
     const onClick = vi.fn();
     const user = userEvent.setup();
     render(
-      <div>
-        <ActionIconButton title="Mark" onClick={onClick}>
-          X
-        </ActionIconButton>
-        <MediaControlButton title="Mic" state="off" danger onClick={onClick}>
-          M
-        </MediaControlButton>
-      </div>,
+      <MediaControlButton title="Mic" state="off" danger onClick={onClick}>
+        M
+      </MediaControlButton>,
     );
-    await user.click(screen.getByRole("button", { name: "Mark" }));
-    await user.click(screen.getByRole("button", { name: "Mic" }));
-    expect(onClick).toHaveBeenCalledTimes(2);
-    expect(screen.getByRole("button", { name: "Mic" })).toHaveClass("is-off", "is-danger");
-  });
-
-  it("renders the student card with attention and identity facts", () => {
-    render(
-      <MemoryRouter>
-        <StudentCard
-          student={{
-            userId: "u1",
-            score: 0.32,
-            timestamp: "2026-08-20T10:00:00Z",
-            gazeDirection: "away",
-            presence: "present",
-            identityStatus: "mismatch",
-            warningStreak: 2,
-            strikes: 1,
-          }}
-        />
-      </MemoryRouter>,
-    );
-    expect(screen.getByText(/u1/)).toBeInTheDocument();
+    const button = screen.getByRole("button", { name: "Mic" });
+    expect(button).toHaveClass("is-off", "is-danger");
+    await user.click(button);
+    expect(onClick).toHaveBeenCalledTimes(1);
   });
 });

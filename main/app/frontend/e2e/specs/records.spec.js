@@ -59,13 +59,13 @@ const ANALYTICS = {
 };
 
 test.describe("records", () => {
-  test.beforeEach(async ({ page }) => {
+  async function seedRoutes(page, listResponse) {
     await seedSession(page, { role: "teacher" });
     await page.route(/\/session\/analytics\/list/, (route) =>
       route.fulfill({
-        status: 200,
+        status: listResponse.status ?? 200,
         contentType: "application/json",
-        body: JSON.stringify(LIST),
+        body: JSON.stringify(listResponse.body),
       }),
     );
     await page.route(/\/session\/[^/]+\/analytics/, (route) =>
@@ -75,9 +75,10 @@ test.describe("records", () => {
         body: JSON.stringify(ANALYTICS),
       }),
     );
-  });
+  }
 
   test("lists records and opens one", async ({ page }) => {
+    await seedRoutes(page, { body: LIST });
     await page.goto("/records");
     await expect(
       page.getByRole("heading", { name: /Session records/i }),
@@ -100,14 +101,7 @@ test.describe("records", () => {
   });
 
   test("empty records explain what will appear", async ({ page }) => {
-    await page.unroute(/\/session\/analytics\/list/);
-    await page.route(/\/session\/analytics\/list/, (route) =>
-      route.fulfill({
-        status: 200,
-        contentType: "application/json",
-        body: JSON.stringify({ sessions: [] }),
-      }),
-    );
+    await seedRoutes(page, { body: { sessions: [] } });
     await page.goto("/records");
     await expect(page.getByText("No records yet")).toBeVisible();
     await expect(
@@ -116,10 +110,7 @@ test.describe("records", () => {
   });
 
   test("record list failure offers a retry", async ({ page }) => {
-    await page.unroute(/\/session\/analytics\/list/);
-    await page.route(/\/session\/analytics\/list/, (route) =>
-      route.fulfill({ status: 500, body: "nope" }),
-    );
+    await seedRoutes(page, { body: "nope", status: 500 });
     await page.goto("/records");
     await expect(page.getByText(/The records could not load/i)).toBeVisible();
     await expect(page.getByRole("button", { name: /Try again/i })).toBeVisible();

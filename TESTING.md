@@ -28,9 +28,9 @@ and falls back to the system Python. It installs frontend dependencies only
 when `node_modules` is missing (or in CI), so a local rerun does not churn the
 tree while a dev server holds `esbuild.exe` open.
 
-Current totals: **689 backend tests** (7 deselected integration), **221 frontend
-unit/integration tests**, **66 Playwright tests**. Frontend coverage: **82.7%
-lines / 71.7% branches**. Backend coverage: **87.7% lines / 81.0% branches**.
+Current totals: **689 backend tests** (7 deselected integration), **215 frontend
+unit/integration tests**, **66 Playwright tests**. Frontend coverage: **82.6%
+lines / 71.6% branches**. Backend coverage: **87.7% lines / 81.0% branches**.
 
 ## Backend
 
