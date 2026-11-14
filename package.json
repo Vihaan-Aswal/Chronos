@@ -1,0 +1,14 @@
+{
+  "name": "chronos",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Chronos verification entry point. Mirrors the CI workflow.",
+  "scripts": {
+    "verify": "node scripts/verify.mjs all",
+    "verify:backend": "node scripts/verify.mjs backend",
+    "verify:frontend": "node scripts/verify.mjs frontend",
+    "verify:e2e": "node scripts/verify.mjs e2e",
+    "verify:load": "node scripts/verify.mjs load",
+    "verify:visual": "node scripts/verify.mjs visual"
+  }
+}

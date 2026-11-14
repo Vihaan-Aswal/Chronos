@@ -1,0 +1,132 @@
+name: verify
+
+on:
+  push:
+    branches: [dev, test/quality-pass, main]
+  pull_request:
+    branches: [dev, main]
+
+concurrency:
+  group: verify-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    name: backend (python 3.12)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            main/app/backend/requirements.txt
+            main/app/backend/requirements-dev.txt
+      - name: Install test tooling
+        working-directory: main/app/backend
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install --upgrade pip
+          .venv/bin/pip install -r requirements.txt -r requirements-dev.txt
+      - name: Unit / contract / privacy / security
+        working-directory: main/app/backend
+        env:
+          ENV: test
+          MOCK_AUTH: "1"
+        run: |
+          .venv/bin/python -m pytest -m "not integration and not load" -q \
+            --cov=. --cov-report=term --cov-report=xml --cov-report=json --cov-fail-under=80
+      - name: Coverage summary
+        if: always()
+        working-directory: main/app/backend
+        run: |
+          .venv/bin/python - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, pathlib
+          path = pathlib.Path("coverage.json")
+          if not path.exists():
+              print("coverage.json missing"); raise SystemExit
+          data = json.loads(path.read_text())
+          groups = {}
+          for name, info in data["files"].items():
+              top = name.split("/")[0].split("\\")[0]
+              g = groups.setdefault(top, [0, 0])
+              g[0] += info["summary"]["num_statements"]
+              g[1] += info["summary"]["missing_lines"]
+          print("### Backend coverage by directory\n")
+          print("| directory | covered | statements | % |")
+          print("|---|---|---|---|")
+          for top, (total, missing) in sorted(groups.items()):
+              pct = 100 * (total - missing) / total if total else 100
+              print(f"| {top} | {total-missing} | {total} | {pct:.1f}% |")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: backend-coverage
+          path: |
+            main/app/backend/coverage.xml
+            main/app/backend/coverage.json
+          if-no-files-found: ignore
+
+  frontend:
+    name: frontend (node 22)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: main/app/frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: main/app/frontend/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm run build
+      - name: Unit + integration coverage
+        run: npx vitest run --coverage
+      - name: Upload coverage
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-coverage
+          path: main/app/frontend/coverage
+          if-no-files-found: ignore
+
+  e2e:
+    name: e2e (chromium)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: main/app/frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: main/app/frontend/package-lock.json
+      - run: npm ci
+      - name: Cache Playwright browsers
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('main/app/frontend/package-lock.json') }}
+      - run: npx playwright install --with-deps chromium
+      - name: Playwright
+        run: npx playwright test --config e2e/playwright.config.js
+      - name: Upload failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-artifacts
+          path: |
+            main/app/frontend/test-results
+            main/app/frontend/playwright-report
+          if-no-files-found: ignore

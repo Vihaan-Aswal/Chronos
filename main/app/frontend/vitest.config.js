@@ -9,5 +9,15 @@ export default defineConfig({
     setupFiles: ["./src/tests/setup.js"],
     include: ["src/**/*.{test,spec}.{js,jsx}"],
     css: false,
+    coverage: {
+      provider: "v8",
+      reporter: ["text", "json-summary", "json", "lcov"],
+      include: ["src/**/*.{js,jsx}"],
+      exclude: ["src/tests/**", "src/**/*.{test,spec}.{js,jsx}"],
+      thresholds: {
+        lines: 80,
+        branches: 70,
+      },
+    },
   },
 });

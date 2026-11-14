@@ -6,3 +6,19 @@
 .impeccable/
 PRODUCT.md
 DESIGN.md
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+main/app/backend/.venv/
+main/app/backend/.coverage
+main/app/backend/coverage.xml
+main/app/backend/coverage.json
+main/app/backend/htmlcov/
+
+# Node / test output
+node_modules/
+main/app/frontend/coverage/
+main/app/frontend/test-results/
+main/app/frontend/playwright-report/

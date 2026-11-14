@@ -4,3 +4,4 @@ python-dotenv
 supabase
 pydantic
 PyJWT
+python-multipart

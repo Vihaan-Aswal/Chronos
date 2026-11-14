@@ -28,3 +28,5 @@ test-results/
 playwright-report/
 e2e/*.log
 e2e/tmp-*
+coverage/
+.playwright-artifacts/
