@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { getWebSocketTicket, getAuthToken } from "../api/ws-auth.js";
+import { getWebSocketTicket } from "../api/ws-auth.js";
 
 /**
  * Teacher WebSocket Hook:
@@ -25,15 +25,9 @@ export default function useTeacherWebSocket(sessionId) {
       let wsUrl = `${base}/ws/teacher/${sessionId}`;
 
       try {
-        try {
-          const ticket = await getWebSocketTicket(sessionId, "teacher");
-          wsUrl = `${wsUrl}?ticket=${ticket}`;
-        } catch {
-          const token = getAuthToken();
-          if (token) {
-            wsUrl = `${wsUrl}?token=${token}`;
-          }
-        }
+        const ticket = await getWebSocketTicket(sessionId, "teacher");
+        if (!isMounted) return;
+        wsUrl = `${wsUrl}?ticket=${ticket}`;
 
         const ws = new WebSocket(wsUrl);
         wsRef.current = ws;
@@ -58,6 +52,9 @@ export default function useTeacherWebSocket(sessionId) {
             const uid = msg.user_id || msg.participant_id;
             if (!uid) return;
 
+            const payload = msg.payload || {};
+            const projection = msg.projection || {};
+
             setStudents((prev) => {
               const prevStudent = prev[uid] || {};
               const isSimulated =
@@ -65,32 +62,49 @@ export default function useTeacherWebSocket(sessionId) {
 
               // --- Normalized Event / Metric Handlers ---
               if (msg.type === "metrics" || msg.type === "OBSERVATION_SAMPLE") {
-                const payload = msg.payload || {};
                 return {
                   ...prev,
                   [uid]: {
                     ...prevStudent,
-                    score: msg.score ?? prevStudent.score ?? 0,
+                    score: msg.score ?? payload.score ?? prevStudent.score ?? 0,
                     timestamp: msg.timestamp || prevStudent.timestamp,
                     gazeDirection:
                       msg.gaze_direction ||
+                      payload.gaze_direction ||
                       prevStudent.gazeDirection ||
                       "center",
-                    ear: msg.ear ?? prevStudent.ear ?? 0,
+                    ear: msg.ear ?? payload.ear ?? prevStudent.ear ?? 0,
                     headPose: msg.head_pose || payload.head_pose ||
                       prevStudent.headPose || { yaw: 0, pitch: 0 },
-                    presence: msg.presence || prevStudent.presence || "unknown",
+                    presence: msg.presence || payload.presence || prevStudent.presence || "unknown",
                     identityStatus:
                       msg.identity_status ||
+                      payload.identity_status ||
                       prevStudent.identityStatus ||
                       "checking",
                     identityMismatchCount:
                       msg.identity_mismatch_count ??
+                      payload.identity_mismatch_count ??
                       prevStudent.identityMismatchCount ??
                       0,
-                    warningStreak: msg.warning_streak ?? prevStudent.warningStreak ?? 0,
-                    cleanStreak: msg.clean_streak ?? prevStudent.cleanStreak ?? 0,
-                    caseState: msg.case_state || prevStudent.caseState || "NONE",
+                    warningStreak:
+                      msg.warning_streak ??
+                      payload.warning_streak ??
+                      projection.warning_streak ??
+                      prevStudent.warningStreak ??
+                      0,
+                    cleanStreak:
+                      msg.clean_streak ??
+                      payload.clean_streak ??
+                      projection.clean_streak ??
+                      prevStudent.cleanStreak ??
+                      0,
+                    caseState:
+                      projection.case_state ||
+                      payload.case_state ||
+                      msg.case_state ||
+                      prevStudent.caseState ||
+                      "NONE",
                     isSimulated,
                   },
                 };
@@ -151,12 +165,38 @@ export default function useTeacherWebSocket(sessionId) {
                   [uid]: {
                     ...prevStudent,
                     isSimulated,
-                    warningStreak: msg.warning_streak ?? prevStudent.warningStreak ?? 0,
-                    cleanStreak: msg.clean_streak ?? prevStudent.cleanStreak ?? 0,
-                    observationState: msg.observation_state || prevStudent.observationState,
-                    classification: msg.classification || prevStudent.classification,
-                    attentionPattern: msg.attention_pattern || prevStudent.attentionPattern,
-                    caseState: msg.case_state || prevStudent.caseState,
+                    warningStreak:
+                      payload.warning_streak ??
+                      projection.warning_streak ??
+                      msg.warning_streak ??
+                      prevStudent.warningStreak ??
+                      0,
+                    cleanStreak:
+                      payload.clean_streak ??
+                      projection.clean_streak ??
+                      msg.clean_streak ??
+                      prevStudent.cleanStreak ??
+                      0,
+                    observationState:
+                      payload.observation_state ||
+                      projection.observation_state ||
+                      msg.observation_state ||
+                      prevStudent.observationState,
+                    classification:
+                      payload.classification ||
+                      projection.classification ||
+                      msg.classification ||
+                      prevStudent.classification,
+                    attentionPattern:
+                      payload.attention_pattern ||
+                      projection.attention_pattern ||
+                      msg.attention_pattern ||
+                      prevStudent.attentionPattern,
+                    caseState:
+                      projection.case_state ||
+                      payload.case_state ||
+                      msg.case_state ||
+                      prevStudent.caseState,
                     timestamp: msg.timestamp || prevStudent.timestamp,
                   },
                 };

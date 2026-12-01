@@ -122,8 +122,76 @@ describe("join screen", () => {
     expect(await screen.findByText(/Lighting good/i)).toBeInTheDocument();
     const join = await screen.findByRole("button", { name: /Verify and join as teacher/i });
     await user.click(join);
+    expect(await screen.findByRole("heading", { name: /Privacy & Consent Transparency/i })).toBeInTheDocument();
+    expect(registerIdentity).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: /Confirm Preferences & Join/i }));
     await waitFor(() => expect(registerIdentity).toHaveBeenCalledWith("u1", expect.any(Array)));
     expect(onJoin).toHaveBeenCalled();
+  });
+
+  it("saves consent choices before registering a new face", async () => {
+    installCamera();
+    const user = userEvent.setup();
+    render(<JoinScreen user={{ id: "u1" }} role="student" onJoin={vi.fn()} token="tok" />);
+
+    await user.click(await screen.findByRole("button", { name: /Verify and join as student/i }));
+    expect(await screen.findByRole("heading", { name: /Privacy & Consent Transparency/i })).toBeInTheDocument();
+    expect(recordConsent).not.toHaveBeenCalled();
+    expect(registerIdentity).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole("button", { name: /Confirm Preferences & Join/i }));
+    await waitFor(() => expect(registerIdentity).toHaveBeenCalled());
+    expect(recordConsent).toHaveBeenCalledWith(
+      "tok",
+      expect.objectContaining({
+        scopes: expect.objectContaining({
+          LIVE_SESSION_PARTICIPATION: true,
+          CAMERA_LOCAL_PROCESSING: true,
+        }),
+      }),
+    );
+    expect(recordConsent.mock.invocationCallOrder[0]).toBeLessThan(
+      registerIdentity.mock.invocationCallOrder[0],
+    );
+  });
+
+  it("does not register a new face when the consent choices cannot be saved", async () => {
+    installCamera();
+    recordConsent.mockRejectedValueOnce(new Error("offline"));
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const onJoin = vi.fn();
+    const user = userEvent.setup();
+    render(<JoinScreen user={{ id: "u1" }} role="student" onJoin={onJoin} token="tok" />);
+
+    await user.click(await screen.findByRole("button", { name: /Verify and join as student/i }));
+    await user.click(screen.getByRole("button", { name: /Confirm Preferences & Join/i }));
+
+    expect(await screen.findByText(/consent choices were not saved/i)).toBeInTheDocument();
+    expect(registerIdentity).not.toHaveBeenCalled();
+    expect(onJoin).not.toHaveBeenCalled();
+    warnSpy.mockRestore();
+  });
+
+  it("fails closed when a manual consent review cannot be saved", async () => {
+    installCamera();
+    recordConsent.mockRejectedValueOnce(new Error("offline"));
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const onJoin = vi.fn();
+    const user = userEvent.setup();
+    render(<JoinScreen user={{ id: "u1" }} role="student" onJoin={onJoin} token="tok" />);
+
+    await user.click(screen.getByRole("button", { name: /Review privacy/i }));
+    await user.click(screen.getByRole("button", { name: /Confirm Preferences & Join/i }));
+    expect(await screen.findByText(/consent choices were not saved/i)).toBeInTheDocument();
+
+    await user.click(await screen.findByRole("button", { name: /Verify and join as student/i }));
+    expect(
+      await screen.findByRole("heading", { name: /Privacy & Consent Transparency/i }),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/consent choices were not saved/i)).toBeInTheDocument();
+    expect(registerIdentity).not.toHaveBeenCalled();
+    expect(onJoin).not.toHaveBeenCalled();
+    warnSpy.mockRestore();
   });
 
   it("joins when the stored embedding matches", async () => {

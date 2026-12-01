@@ -83,3 +83,128 @@ def test_start_session_fails_closed_on_provider_violation(test_client, monkeypat
     assert start_res.status_code == 412
     assert "Meeting provider privacy check failed" in start_res.json()["detail"]
 
+
+def test_live_100ms_template_shape_flags_recording_destinations():
+    """The real 100ms v2 template payload must be parsed, not silently passed."""
+    verifier = HMSComplianceVerifier()
+    template = {
+        "destinations": {
+            "browserRecordings": {"bucket": "chronos-violation"},
+            "rtmpDestinations": {"streamKey": "x"},
+            "hlsDestinations": {"path": "/hls"},
+            "transcriptions": {"language": "en"},
+        },
+        "plugins": {},
+        "roles": {
+            "host": {"permissions": {"browserRecording": False}},
+            "guest": {"permissions": {"browserRecording": False}},
+        },
+    }
+
+    is_compliant, violations, metadata = verifier.verify_room_and_template_compliance(
+        custom_config=template
+    )
+
+    assert is_compliant is False
+    joined = " ".join(violations)
+    assert "Browser/Composite recording is ENABLED" in joined
+    assert "RTMP streaming destination is configured" in joined
+    assert "HLS recording is ENABLED" in joined
+    assert "Live transcription is ENABLED" in joined
+    assert metadata["checks"]["rtmp_streaming"] == "CONFIGURED"
+
+
+def test_live_100ms_template_flags_role_recording_permission():
+    """A role allowed to record is a privacy violation even with no destinations."""
+    verifier = HMSComplianceVerifier()
+    template = {
+        "destinations": {
+            "browserRecordings": {},
+            "rtmpDestinations": {},
+            "hlsDestinations": {},
+            "transcriptions": {},
+        },
+        "plugins": {},
+        "roles": {
+            "host": {
+                "permissions": {
+                    "browserRecording": True,
+                    "hlsStreaming": False,
+                    "rtmpStreaming": False,
+                }
+            }
+        },
+    }
+
+    is_compliant, violations, metadata = verifier.verify_room_and_template_compliance(
+        custom_config=template
+    )
+
+    assert is_compliant is False
+    assert any("host" in v and "browser recording" in v for v in violations)
+    assert metadata["checks"]["role_permissions"] == "ENABLED"
+
+
+def test_live_100ms_template_compliant_shape_passes():
+    verifier = HMSComplianceVerifier()
+    template = {
+        "destinations": {
+            "browserRecordings": {"enabled": False},
+            "rtmpDestinations": {},
+            "hlsDestinations": {},
+            "transcriptions": {},
+        },
+        "plugins": {},
+        "roles": {"host": {"permissions": {"browserRecording": False}}},
+    }
+
+    is_compliant, violations, metadata = verifier.verify_room_and_template_compliance(
+        custom_config=template
+    )
+
+    assert is_compliant is True
+    assert violations == []
+    assert metadata["checks"]["role_permissions"] == "LOCKED"
+
+
+def test_production_rejects_mock_provider_credentials(monkeypatch):
+    """Production must never return COMPLIANT from the mock credential path."""
+    monkeypatch.setenv("ENV", "production")
+    monkeypatch.setenv("RUN_LIVE_HMS_TESTS", "1")
+
+    verifier = HMSComplianceVerifier(
+        access_key="mock_hms_access",
+        secret="mock_test_hms_secret_32_characters_long",
+    )
+    is_compliant, violations, metadata = verifier.verify_room_and_template_compliance(
+        room_id="room-123"
+    )
+
+    assert is_compliant is False
+    assert any("mock" in v.lower() for v in violations)
+    assert metadata["provider_mode"] == "MOCK_REJECTED"
+
+
+def test_production_live_check_does_not_silently_pass(monkeypatch):
+    """A live production check that cannot reach 100ms must fail closed."""
+    monkeypatch.setenv("ENV", "production")
+    monkeypatch.delenv("RUN_LIVE_HMS_TESTS", raising=False)
+
+    verifier = HMSComplianceVerifier(
+        access_key="real_access_key",
+        secret="real_secret_key_for_hms_verification",
+    )
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("network unavailable")
+
+    monkeypatch.setattr(verifier, "_fetch_json", boom)
+
+    is_compliant, violations, metadata = verifier.verify_room_and_template_compliance(
+        room_id="room-real"
+    )
+
+    assert is_compliant is False
+    assert metadata["provider_mode"] == "LIVE"
+    assert any("network unavailable" in v for v in violations)
+

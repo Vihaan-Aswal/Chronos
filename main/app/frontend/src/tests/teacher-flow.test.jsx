@@ -1,7 +1,7 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const wsState = vi.hoisted(() => ({ students: {}, cases: [], connected: true }));
 
@@ -17,6 +17,7 @@ vi.mock("../hooks/use-teacher-websocket.js", async () => {
 });
 vi.mock("../hooks/use-classroom-simulator.js", () => ({
   default: vi.fn(),
+  canRunClassroomSimulator: () => true,
   isSimulatedStudentId: (id) => String(id || "").startsWith("usr-sim-"),
 }));
 vi.mock("../meeting/hms-meeting.jsx", async () => {
@@ -73,16 +74,22 @@ import TeacherPage from "../pages/teacher-page.jsx";
 
 function LocationProbe() {
   const location = useLocation();
-  return <div data-testid="location">{location.pathname}</div>;
+  return (
+    <div data-testid="location">
+      {location.pathname}
+      {location.search}
+    </div>
+  );
 }
 
-function renderTeacher(path = "/teacher?preview=live") {
+function renderTeacher(path = "/teacher?preview=live", state) {
   return render(
-    <MemoryRouter initialEntries={[path]}>
+    <MemoryRouter initialEntries={[state ? { pathname: path, state } : path]}>
       <Routes>
         <Route path="/teacher" element={<TeacherPage />} />
-        <Route path="*" element={<LocationProbe />} />
+        <Route path="*" element={<div />} />
       </Routes>
+      <LocationProbe />
     </MemoryRouter>,
   );
 }
@@ -115,7 +122,9 @@ const simulatedStudent = {
 beforeEach(() => {
   sessionStorage.clear();
   sessionStorage.setItem("chronos_user", JSON.stringify({ id: "t1", email: "teacher@x.test" }));
+  sessionStorage.setItem("chronos_token", "tok");
   sessionStorage.setItem("chronos_role", "teacher");
+  vi.stubEnv("VITE_ENABLE_CLASSROOM_SIMULATOR", "true");
   vi.clearAllMocks();
   wsState.students = { u1: flaggedStudent, u2: stableStudent, "usr-sim-01": simulatedStudent };
   wsState.cases = [];
@@ -126,6 +135,11 @@ beforeEach(() => {
   triggerLiveness.mockResolvedValue({ status: "ok" });
   globalThis.fetch = vi.fn().mockResolvedValue({ ok: true, json: async () => ({}) });
   window.history.replaceState({}, "", "/");
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllEnvs();
 });
 
 describe("teacher page", () => {
@@ -181,7 +195,10 @@ describe("teacher page", () => {
     await waitFor(() => expect(screen.getByText("Exam context")).toBeInTheDocument());
     expect(globalThis.fetch).toHaveBeenCalledWith(
       expect.stringContaining("/session/set-class-context"),
-      expect.objectContaining({ method: "POST" }),
+      expect.objectContaining({
+        method: "POST",
+        headers: expect.objectContaining({ Authorization: "Bearer tok" }),
+      }),
     );
 
     await user.click(screen.getByRole("button", { name: /^Normal tab$/i }));
@@ -288,21 +305,86 @@ describe("teacher page", () => {
 
   it("ends the session, shows the record and saves it", async () => {
     const user = userEvent.setup();
-    renderTeacher();
+    wsState.students = {
+      ...wsState.students,
+      u1: { ...flaggedStudent, ear: 0.2 },
+    };
+    renderTeacher("/teacher?preview=live&sessionId=ses-1");
     await user.click(screen.getByRole("button", { name: /End session/i }));
     const dialog = await screen.findByRole("dialog", { name: /End the session/i });
     await user.click(within(dialog).getByRole("button", { name: /^End session$/i }));
     expect(await screen.findByRole("heading", { name: /^Session record$/i })).toBeInTheDocument();
+    expect(globalThis.fetch).toHaveBeenCalledWith(
+      expect.stringContaining("/session/ses-1/end"),
+      expect.objectContaining({
+        method: "POST",
+        headers: expect.objectContaining({ Authorization: "Bearer tok" }),
+      }),
+    );
     expect(screen.getByText(/Attention over time/i)).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: /Save record/i }));
     await waitFor(() =>
       expect(globalThis.fetch).toHaveBeenCalledWith(
         expect.stringContaining("/session/save-analytics"),
-        expect.objectContaining({ method: "POST" }),
+        expect.objectContaining({
+          method: "POST",
+          headers: expect.objectContaining({ Authorization: "Bearer tok" }),
+        }),
       ),
+    );
+    const saveCall = globalThis.fetch.mock.calls.find(([url]) =>
+      String(url).includes("/session/save-analytics"),
+    );
+    const saveBody = JSON.parse(saveCall[1].body);
+    expect(saveBody.confusion_hotspots).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ student_count: 1, studentCount: 1 }),
+      ]),
     );
     await user.click(screen.getByRole("button", { name: /^Close$/i }));
     await waitFor(() => expect(screen.getByTestId("location")).toHaveTextContent("/"));
+  });
+
+  it("opens the record when the end-session request hangs", async () => {
+    vi.useFakeTimers();
+    globalThis.fetch = vi.fn((url) => {
+      if (String(url).includes("/session/ses-1/end")) {
+        return new Promise(() => {});
+      }
+      return Promise.resolve({ ok: true, json: async () => ({}) });
+    });
+    const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    renderTeacher("/teacher?preview=live&sessionId=ses-1");
+    fireEvent.click(screen.getByRole("button", { name: /End session/i }));
+    const dialog = screen.getByRole("dialog", { name: /End the session/i });
+    fireEvent.click(within(dialog).getByRole("button", { name: /^End session$/i }));
+
+    expect(screen.queryByRole("heading", { name: /^Session record$/i })).not.toBeInTheDocument();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+
+    expect(screen.getByRole("heading", { name: /^Session record$/i })).toBeInTheDocument();
+    expect(globalThis.fetch).toHaveBeenCalledWith(
+      expect.stringContaining("/session/ses-1/end"),
+      expect.objectContaining({ method: "POST" }),
+    );
+    consoleSpy.mockRestore();
+  });
+
+  it("flags students from server case state even when the legacy score is high", () => {
+    wsState.students = {
+      u1: {
+        ...stableStudent,
+        score: 0.99,
+        caseState: "ACTION_REQUIRED",
+        warningStreak: 3,
+      },
+    };
+    renderTeacher();
+    expect(screen.getByRole("button", { name: /Needs attention \(1\)/i })).toBeInTheDocument();
+    expect(screen.getAllByText(/Action required/i).length).toBeGreaterThan(0);
   });
 
   it("auto-joins after readiness and closes the rail with Escape", async () => {
@@ -318,5 +400,136 @@ describe("teacher page", () => {
     await waitFor(() => expect(screen.getByTestId("hms-meeting")).toBeInTheDocument());
     fireEvent.keyDown(window, { key: "Escape" });
     await waitFor(() => expect(screen.getByRole("button", { name: /^Students$/i })).toBeInTheDocument());
+  });
+
+  it("bootstraps a durable session when a teacher joins without a session id", async () => {
+    globalThis.fetch = vi.fn(async (url) => {
+      if (String(url).includes("/session/create")) {
+        return { ok: true, json: async () => ({ session: { session_id: "ses-live-1" } }) };
+      }
+      return { ok: true, json: async () => ({}) };
+    });
+
+    render(
+      <MemoryRouter
+        initialEntries={[{ pathname: "/teacher", state: { readinessCompleted: true, user: { id: "t1", email: "t@x" } } }]}
+      >
+        <Routes>
+          <Route path="/teacher" element={<TeacherPage />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    await waitFor(() =>
+      expect(globalThis.fetch).toHaveBeenCalledWith(
+        expect.stringContaining("/session/create"),
+        expect.objectContaining({ method: "POST" }),
+      ),
+    );
+    await waitFor(() =>
+      expect(globalThis.fetch).toHaveBeenCalledWith(
+        expect.stringContaining("/session/ses-live-1/start"),
+        expect.objectContaining({ method: "POST" }),
+      ),
+    );
+  });
+
+  it("falls back to default-session when the bootstrap fails", async () => {
+    globalThis.fetch = vi.fn().mockResolvedValue({ ok: false });
+    const user = userEvent.setup();
+    render(
+      <MemoryRouter
+        initialEntries={[{ pathname: "/teacher", state: { readinessCompleted: true, user: { id: "t1", email: "t@x" } } }]}
+      >
+        <Routes>
+          <Route path="/teacher" element={<TeacherPage />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => expect(screen.getByTestId("hms-meeting")).toBeInTheDocument());
+    await waitFor(() =>
+      expect(globalThis.fetch).toHaveBeenCalledWith(
+        expect.stringContaining("/session/create"),
+        expect.anything(),
+      ),
+    );
+    await user.click(screen.getByRole("button", { name: /Check engagement/i }));
+    await waitFor(() =>
+      expect(triggerLiveness).toHaveBeenCalledWith("default-session", null),
+    );
+  });
+
+  it("keeps a bootstrapped session in the URL after start", async () => {
+    globalThis.fetch = vi.fn(async (url) => {
+      if (String(url).includes("/session/create")) {
+        return { ok: true, json: async () => ({ session: { session_id: "ses-live-1" } }) };
+      }
+      return { ok: true, json: async () => ({}) };
+    });
+
+    renderTeacher("/teacher", {
+      readinessCompleted: true,
+      user: { id: "t1", email: "t@x" },
+    });
+
+    await waitFor(() =>
+      expect(globalThis.fetch).toHaveBeenCalledWith(
+        expect.stringContaining("/session/ses-live-1/start"),
+        expect.objectContaining({ method: "POST" }),
+      ),
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("location")).toHaveTextContent("sessionId=ses-live-1"),
+    );
+    const createCalls = globalThis.fetch.mock.calls.filter(([url]) =>
+      String(url).includes("/session/create"),
+    );
+    expect(createCalls).toHaveLength(1);
+  });
+
+  it("reuses the session from the URL instead of bootstrapping again", async () => {
+    globalThis.fetch = vi.fn().mockResolvedValue({ ok: true, json: async () => ({}) });
+    const user = userEvent.setup();
+
+    renderTeacher("/teacher?sessionId=ses-existing");
+    await user.click(screen.getByRole("button", { name: /Mock join teacher/i }));
+    await waitFor(() => expect(screen.getByTestId("hms-meeting")).toBeInTheDocument());
+
+    expect(globalThis.fetch).not.toHaveBeenCalledWith(
+      expect.stringContaining("/session/create"),
+      expect.anything(),
+    );
+  });
+
+  it("ends the draft and stays on default-session when start fails", async () => {
+    const urls = [];
+    globalThis.fetch = vi.fn(async (url) => {
+      const target = String(url);
+      urls.push(target);
+      if (target.includes("/session/create")) {
+        return { ok: true, json: async () => ({ session: { session_id: "ses-draft-1" } }) };
+      }
+      if (target.includes("/session/ses-draft-1/start")) {
+        return { ok: false, json: async () => ({ detail: "provider non-compliant" }) };
+      }
+      return { ok: true, json: async () => ({}) };
+    });
+    const user = userEvent.setup();
+
+    renderTeacher("/teacher", {
+      readinessCompleted: true,
+      user: { id: "t1", email: "t@x" },
+    });
+
+    await waitFor(() =>
+      expect(urls.some((target) => target.includes("/session/ses-draft-1/end"))).toBe(true),
+    );
+    expect(screen.getByTestId("location")).not.toHaveTextContent("ses-draft-1");
+
+    await user.click(screen.getByRole("button", { name: /Check engagement/i }));
+    await waitFor(() =>
+      expect(triggerLiveness).toHaveBeenCalledWith("default-session", null),
+    );
   });
 });

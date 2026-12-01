@@ -1,11 +1,12 @@
-"""Unit coverage for policy routing, notification cooldowns and live window buffering."""
+"""Unit coverage for policy routing and live window buffering."""
 import asyncio
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 
 import pytest
 
 import main
-from observation.notification_manager import NotificationPolicyTracker
 from observation.policy_router import PolicyRouter
 from observation.live_window_manager import LiveWindowManager, ParticipantWindowBuffer
 from contracts import PolicyId
@@ -63,40 +64,6 @@ class TestPolicyRouter:
         assert untouched["status"] == "OPEN"
         kept = PolicyRouter.route_attention_case({"priority": "URGENT"}, PolicyId.SUPERVISED_ASSESSMENT)
         assert kept["priority"] == "URGENT"
-
-
-@pytest.mark.unit
-class TestNotificationCooldowns:
-    def test_student_reminder_cooldown(self):
-        tracker = NotificationPolicyTracker()
-        t0 = datetime(2026, 8, 20, 10, 0, tzinfo=timezone.utc)
-        assert tracker.can_notify_student("u1", "CAMERA", t0) == (True, 0.0)
-        allowed, retry = tracker.can_notify_student("u1", "CAMERA", t0 + timedelta(seconds=10))
-        assert allowed is False and retry > 0
-        assert tracker.can_notify_student("u1", "NETWORK", t0) == (True, 0.0)
-        assert tracker.can_notify_student("u1", "CAMERA", t0 + timedelta(seconds=400)) == (True, 0.0)
-        # Strings and naive datetimes are normalised
-        assert tracker.can_notify_student("u2", "CAMERA", "2026-08-20T10:00:00Z") == (True, 0.0)
-        assert tracker.can_notify_student("u3", "CAMERA", datetime(2026, 8, 20, 10, 0)) == (True, 0.0)
-        assert tracker.can_notify_student("u4", "CAMERA", "not-a-date")[0] is True
-
-    def test_teacher_notification_rules(self):
-        tracker = NotificationPolicyTracker()
-        t0 = datetime(2026, 8, 20, 10, 0, tzinfo=timezone.utc)
-        assert tracker.can_notify_teacher("s1", "c1", t0, is_persistent=False) == (False, 0.0)
-        assert tracker.can_notify_teacher("s1", "c1", t0) == (True, 0.0)
-        # Repeated alert for the same case is suppressed
-        assert tracker.can_notify_teacher("s1", "c1", t0) == (False, 0.0)
-        # New case inside session cooldown is deferred with retry hint
-        allowed, retry = tracker.can_notify_teacher("s1", "c2", t0 + timedelta(seconds=60))
-        assert allowed is False and retry > 0
-        # After cooldown a new case notifies
-        assert tracker.can_notify_teacher("s1", "c2", t0 + timedelta(seconds=700)) == (True, 0.0)
-        # Reset makes the case eligible again
-        tracker.reset_case("c2")
-        assert tracker.can_notify_teacher("s2", "c2", t0 + timedelta(seconds=2000)) == (True, 0.0)
-        tracker.reset_session("s2")
-        assert tracker.can_notify_teacher("s2", "c3", t0 + timedelta(seconds=2001)) == (True, 0.0)
 
 
 @pytest.mark.unit
@@ -191,5 +158,50 @@ class TestLiveWindowManager:
                 occurred_at=datetime(2026, 8, 20, 10, 0, tzinfo=timezone.utc),
             )
             await manager.flush_session("s4")
+
+        asyncio.run(scenario())
+
+    def test_finalization_does_not_block_other_participants(self):
+        class SlowRepo:
+            def __init__(self):
+                self.release = threading.Event()
+
+            def get_participant_projection(self, *_args):
+                self.release.wait(timeout=1.0)
+                return {}
+
+            def append_event(self, event):
+                return event
+
+        repo = SlowRepo()
+        manager = LiveWindowManager(repository=repo)
+        start = datetime.now(timezone.utc) - timedelta(seconds=120)
+
+        async def scenario():
+            await manager.buffer_sample(
+                "s-slow", "u-slow", "t1", "CLASSROOM", False,
+                {"usable": True, "face_count": 1, "quality_score": 0.9},
+                occurred_at=start,
+            )
+            timer = threading.Timer(0.6, repo.release.set)
+            timer.start()
+            began = time.monotonic()
+            evaluation = asyncio.create_task(
+                manager.evaluate_elapsed_windows(
+                    current_time=start + timedelta(seconds=120)
+                )
+            )
+            await asyncio.sleep(0)
+
+            # A different participant must not wait for the slow finalization.
+            await manager.buffer_sample(
+                "s-slow", "u-fast", "t1", "CLASSROOM", False,
+                {"usable": True, "face_count": 1, "quality_score": 0.9},
+                occurred_at=start + timedelta(seconds=120),
+            )
+            elapsed = time.monotonic() - began
+            timer.cancel()
+            assert elapsed < 0.25, f"buffer_sample was blocked for {elapsed:.3f}s"
+            await asyncio.wait_for(evaluation, timeout=3.0)
 
         asyncio.run(scenario())

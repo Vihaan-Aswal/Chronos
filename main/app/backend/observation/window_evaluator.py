@@ -8,19 +8,7 @@ from typing import Any, Dict, List, Optional, Set, Union
 
 from .config import ObservationClockConfig, get_config
 from .classifier import UsableSegmentClassifier, SegmentClassificationResult
-
-
-def _normalize_dt(dt_val: Optional[Union[datetime, str]]) -> Optional[datetime]:
-    if dt_val is None:
-        return None
-    if isinstance(dt_val, str):
-        try:
-            dt_val = datetime.fromisoformat(dt_val.replace("Z", "+00:00"))
-        except Exception:
-            return None
-    if dt_val.tzinfo is None:
-        dt_val = dt_val.replace(tzinfo=timezone.utc)
-    return dt_val
+from time_utils import normalize_optional_dt
 
 
 class WindowEvaluator:
@@ -40,8 +28,8 @@ class WindowEvaluator:
     ):
         self.config = config or get_config(is_demo=is_demo)
         self.window_id = window_id or f"win-{int(datetime.now(timezone.utc).timestamp())}"
-        self.window_start = _normalize_dt(window_start)
-        self.window_end = _normalize_dt(window_end)
+        self.window_start = normalize_optional_dt(window_start)
+        self.window_end = normalize_optional_dt(window_end)
         self.segments: List[SegmentClassificationResult] = []
         self.seen_sample_ids: Set[str] = set()
 
@@ -71,7 +59,7 @@ class WindowEvaluator:
             self.seen_sample_ids.add(str(sample_id))
 
         # 2. Timing boundary and late grace check
-        sample_dt = _normalize_dt(timestamp or data.get("timestamp") or data.get("occurred_at"))
+        sample_dt = normalize_optional_dt(timestamp or data.get("timestamp") or data.get("occurred_at"))
         if sample_dt is not None:
             grace = timedelta(seconds=self.config.late_event_grace_sec)
             if self.window_start is not None and sample_dt < (self.window_start - grace):

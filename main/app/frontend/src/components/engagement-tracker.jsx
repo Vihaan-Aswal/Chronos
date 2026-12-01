@@ -39,6 +39,9 @@ export default function EngagementTracker({
   onNudge,
   onVisionStatusChange,
   onStateChange,
+  onConnectionChange,
+  onTrackerReady,
+  onReturnFromAway,
 }) {
   const videoRef = useRef(null);
   const canvasRef = useRef(null);
@@ -60,6 +63,11 @@ export default function EngagementTracker({
   const currentPoseRef = useRef({ yaw: 0, pitch: 0, roll: 0 });
   const onVisionStatusChangeRef = useRef(onVisionStatusChange);
   const onStateChangeRef = useRef(onStateChange);
+  const onConnectionChangeRef = useRef(onConnectionChange);
+  const onTrackerReadyRef = useRef(onTrackerReady);
+  const onReturnFromAwayRef = useRef(onReturnFromAway);
+  const sendRef = useRef(null);
+  const connectedRef = useRef(false);
 
   useEffect(() => {
     onVisionStatusChangeRef.current = onVisionStatusChange;
@@ -68,6 +76,18 @@ export default function EngagementTracker({
   useEffect(() => {
     onStateChangeRef.current = onStateChange;
   }, [onStateChange]);
+
+  useEffect(() => {
+    onConnectionChangeRef.current = onConnectionChange;
+  }, [onConnectionChange]);
+
+  useEffect(() => {
+    onTrackerReadyRef.current = onTrackerReady;
+  }, [onTrackerReady]);
+
+  useEffect(() => {
+    onReturnFromAwayRef.current = onReturnFromAway;
+  }, [onReturnFromAway]);
 
   // A readable band for the student rail. The browser no longer scores
   // engagement, so the band reflects what the camera can actually see.
@@ -110,6 +130,15 @@ export default function EngagementTracker({
     }
   });
 
+  useEffect(() => {
+    sendRef.current = send;
+  }, [send]);
+
+  useEffect(() => {
+    connectedRef.current = connected;
+    onConnectionChangeRef.current?.(connected);
+  }, [connected]);
+
   // Initialize Observation Adapter & Browser Visibility Tracker
   useEffect(() => {
     if (!sessionId || !userId) return;
@@ -124,8 +153,8 @@ export default function EngagementTracker({
       policyId: "CLASSROOM",
       isDemo,
       onSampleProduced: (envelope) => {
-        if (typeof send === "function" && connected) {
-          send(envelope);
+        if (typeof sendRef.current === "function" && connectedRef.current) {
+          sendRef.current(envelope);
         }
       },
     });
@@ -136,17 +165,29 @@ export default function EngagementTracker({
       tenantId,
       policyId: "CLASSROOM",
       onEventProduced: (envelope) => {
-        if (typeof send === "function" && connected) {
-          send(envelope);
+        if (typeof sendRef.current === "function" && connectedRef.current) {
+          sendRef.current(envelope);
         }
         if (envelope.event_type === "PAGE_HIDDEN" || envelope.event_type === "WINDOW_BLURRED") {
           setTabSwitchPopup(true);
+        }
+        const durationMs = envelope?.payload?.duration_ms || 0;
+        if (
+          (envelope.event_type === "PAGE_VISIBLE" ||
+            envelope.event_type === "WINDOW_FOCUSED") &&
+          durationMs >= 15000
+        ) {
+          onReturnFromAwayRef.current?.({
+            awaySeconds: Math.round(durationMs / 1000),
+            eventType: envelope.event_type,
+          });
         }
       },
     });
 
     adapterRef.current = adapter;
     visibilityTrackerRef.current = visibilityTracker;
+    onTrackerReadyRef.current?.(visibilityTracker);
 
     adapter.start();
     visibilityTracker.start();
@@ -154,8 +195,11 @@ export default function EngagementTracker({
     return () => {
       adapter.stop();
       visibilityTracker.stop();
+      adapterRef.current = null;
+      visibilityTrackerRef.current = null;
+      onTrackerReadyRef.current?.(null);
     };
-  }, [sessionId, userId, connected, send]);
+  }, [sessionId, userId]);
 
   // Load embedder and stored reference identity on mount
   useEffect(() => {

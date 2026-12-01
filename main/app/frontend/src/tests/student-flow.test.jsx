@@ -190,6 +190,20 @@ describe("student page", () => {
     expect(screen.getByText("Verified")).toBeInTheDocument();
   });
 
+  it("prefers a stored invite session over default-session", () => {
+    sessionStorage.setItem("chronos_pending_session", "ses-stored");
+    renderStudent("/student?preview=live");
+    expect(screen.getAllByText("ses-stored").length).toBeGreaterThan(0);
+    expect(screen.queryAllByText("default-session")).toHaveLength(0);
+  });
+
+  it("prefers the URL session over the stored invite", () => {
+    sessionStorage.setItem("chronos_pending_session", "ses-stored");
+    renderStudent("/student?preview=live&sessionId=ses-url");
+    expect(screen.getAllByText("ses-url").length).toBeGreaterThan(0);
+    expect(screen.queryAllByText("ses-stored")).toHaveLength(0);
+  });
+
   it("shows a nudge notification and a return-to-session prompt", async () => {
     const user = userEvent.setup();
     renderStudent();

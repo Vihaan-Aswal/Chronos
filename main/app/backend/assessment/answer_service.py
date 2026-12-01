@@ -13,7 +13,6 @@ Provides domain logic for student answer workflows:
 """
 from __future__ import annotations
 
-import os
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
@@ -23,7 +22,6 @@ from contracts import ActorRole, EventEnvelope, EventSource, EventType, PolicyId
 from repository import ChronosDomainRepository
 from storage.storage_service import (
     DEFAULT_SIGNED_URL_TTL_SECONDS,
-    MAX_FILE_SIZE_BYTES,
     StorageService,
     StorageValidationError,
     compute_content_hash,
@@ -31,19 +29,11 @@ from storage.storage_service import (
     get_storage_service,
     validate_file_content,
 )
+from time_utils import parse_iso_datetime
 
 logger = get_logger("chronos.assessment.answer_service")
 
 MAX_SUBMISSION_VERSIONS: int = 3
-
-
-def parse_iso_datetime(iso_str: str) -> datetime:
-    """Parses ISO-8601 string to a timezone-aware UTC datetime."""
-    clean = iso_str.replace("Z", "+00:00")
-    dt = datetime.fromisoformat(clean)
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt
 
 
 class AnswerService:

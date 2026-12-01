@@ -28,9 +28,9 @@ and falls back to the system Python. It installs frontend dependencies only
 when `node_modules` is missing (or in CI), so a local rerun does not churn the
 tree while a dev server holds `esbuild.exe` open.
 
-Current totals: **689 backend tests** (7 deselected integration), **215 frontend
-unit/integration tests**, **66 Playwright tests**. Frontend coverage: **82.6%
-lines / 71.6% branches**. Backend coverage: **87.7% lines / 81.0% branches**.
+Current totals: **749 backend tests** (1 deselected load test), **251 frontend
+unit/integration tests**, **66 Playwright tests**. Frontend coverage: **85.5%
+lines / 73.5% branches**. Backend coverage: **87.7% lines / 81.2% branches**.
 
 ## Backend
 
@@ -40,8 +40,14 @@ python -m venv .venv
 .venv/Scripts/pip install -r requirements.txt -r requirements-dev.txt   # Windows
 .venv/bin/pip     install -r requirements.txt -r requirements-dev.txt   # Unix
 
-.venv/Scripts/python -m pytest -m "not integration and not load" -q --cov=. --cov-report=term
+.venv/Scripts/python -m pytest -m "not load" -q --cov=. --cov-report=term
 .venv/Scripts/python -m pytest -m load -q -s tests/load                 # opt-in
+
+# Live project smoke (schema, bucket, auth, full session flow). Never runs in CI.
+# Windows
+$env:RUN_LIVE_SUPABASE_TESTS='1'; .venv\Scripts\python -m pytest tests_live -q
+# Unix
+RUN_LIVE_SUPABASE_TESTS=1 .venv/bin/python -m pytest tests_live -q
 ```
 
 - Config: `pytest.ini` (`unit`, `contract`, `privacy`, `security`, `integration`,
@@ -196,7 +202,7 @@ catch a real regression. If a full Lighthouse report is ever required, add
 `dev`/`main`) runs three jobs with pip/npm/Playwright caching and
 `cancel-in-progress` concurrency:
 
-1. **backend** — Python 3.12, venv, `pytest -m "not integration and not load"`
+1. **backend** — Python 3.12, venv, `pytest -m "not load"`
    with coverage gate, per-directory coverage in the job summary, coverage
    artifact.
 2. **frontend** — Node 22, `npm ci`, lint, typecheck, build,

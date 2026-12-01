@@ -1,6 +1,6 @@
 import { test, expect } from "@playwright/test";
 import AxeBuilder from "@axe-core/playwright";
-import { mockBackend, mockStudentSocket, mockTeacherSocket, seedSession } from "../helpers.js";
+import { mockBackend, mockStudentSocket, mockSupabaseSignIn, mockTeacherSocket, seedSession, FAKE_USER } from "../helpers.js";
 
 const ROUTES = [
   { name: "home", path: "/?motion=off" },
@@ -63,8 +63,20 @@ test.describe("accessibility", () => {
     await expect(page.getByRole("alert")).toBeVisible();
     await expect(page.locator(":focus")).toHaveAttribute("role", "alert");
 
-    await seedSession(page, { role: "teacher" });
-    await page.goto("/choose-role?motion=off");
+    await mockSupabaseSignIn(page, { ok: true });
+    await page.route(/\/auth\/role$/, (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ status: "success", role: "teacher" }),
+      }),
+    );
+    await page.goto("/signin?motion=off");
+    await page.locator("#email").fill(FAKE_USER.email);
+    await page.locator("#password").fill("secret");
+    await page.getByRole("button", { name: /^sign in$/i }).click();
+    await expect(page).toHaveURL(/\/choose-role$/);
+
     const teacher = page.getByRole("button", { name: /Continue as teacher/i });
     await teacher.focus();
     await page.keyboard.press("Enter");

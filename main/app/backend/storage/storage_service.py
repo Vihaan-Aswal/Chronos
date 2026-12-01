@@ -15,9 +15,8 @@ import re
 import time
 import urllib.parse
 from abc import ABC, abstractmethod
-from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, Optional, Tuple, Union
 
 from chronos_logging import get_logger
 
@@ -577,21 +576,41 @@ def get_storage_service(
     supabase_client: Optional[Any] = None,
     bucket_name: str = "chronos-artifacts",
 ) -> StorageService:
-    """
-    Returns the configured StorageService instance.
-    Defaults to LocalStorageService for testing/development environments.
+    """Return the configured storage service.
+
+    A supplied Supabase client selects Supabase storage unless the provider is
+    explicitly ``local``. Production local storage must point at a real base
+    directory: a process dict is not durable storage.
     """
     global _STORAGE_SERVICE_INSTANCE
-    if _STORAGE_SERVICE_INSTANCE is not None and provider is None:
+    if _STORAGE_SERVICE_INSTANCE is not None and provider is None and supabase_client is None:
         return _STORAGE_SERVICE_INSTANCE
 
-    chosen_provider = provider or os.getenv("STORAGE_PROVIDER", "local").lower()
-    is_test = os.getenv("ENV") == "test" or os.getenv("MOCK_AUTH", "0") == "1"
-
-    if chosen_provider == "supabase" and not is_test and supabase_client:
-        service = SupabaseStorageService(supabase_client=supabase_client, bucket_name=bucket_name)
+    explicit_provider = provider or os.getenv("STORAGE_PROVIDER")
+    if explicit_provider:
+        chosen_provider = explicit_provider.lower()
+    elif supabase_client is not None:
+        chosen_provider = "supabase"
     else:
-        service = LocalStorageService()
+        chosen_provider = "local"
+
+    if chosen_provider == "supabase":
+        if supabase_client is None:
+            raise RuntimeError(
+                "Supabase storage selected but no Supabase client was supplied"
+            )
+        service: StorageService = SupabaseStorageService(
+            supabase_client=supabase_client, bucket_name=bucket_name
+        )
+    else:
+        base_dir = os.getenv("STORAGE_LOCAL_DIR")
+        if os.getenv("ENV") == "production" and not base_dir:
+            raise RuntimeError(
+                "Production storage cannot use the in-memory local provider. "
+                "Set STORAGE_LOCAL_DIR to a persistent directory or configure "
+                "Supabase storage."
+            )
+        service = LocalStorageService(base_dir=base_dir)
 
     if _STORAGE_SERVICE_INSTANCE is None:
         _STORAGE_SERVICE_INSTANCE = service

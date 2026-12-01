@@ -3,7 +3,7 @@ Chronos Retention & Deletion Engine (W6.4, W6.5, W6.6)
 Specification: PRIVACY_DATA_MODEL.md §2, §6 & QUALITY_REQUIREMENTS.md §6
 """
 from datetime import datetime, timezone, timedelta
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
 import uuid
 import hashlib
 import hmac
@@ -74,8 +74,10 @@ class RetentionService:
             "executed_at": now.isoformat(),
         }
 
-        # Step 1 & 2: Check Legal / Institutional Holds
-        if self.legal_holds.is_record_held(tenant_id, session_id=session_id, data_class="ALL"):
+        # Step 1 & 2: Check Legal / Institutional Holds. All-or-nothing: any
+        # active hold covering the session blocks deletion, regardless of the
+        # data classes named on the hold.
+        if self.legal_holds.is_session_held(tenant_id, session_id):
             result["status"] = "BLOCKED_BY_HOLD"
             result["held_items"].append({
                 "session_id": session_id,
@@ -129,8 +131,54 @@ class RetentionService:
                 logger.debug(f"Storage file delete note: {e}")
 
         # Step 3 & 4: Purge Database Records across Projections and Events
-        purged_db_records = self.repo.purge_session_records(session_id, tenant_id)
+        try:
+            purged_db_records = self.repo.purge_session_records(session_id, tenant_id)
+        except Exception as e:
+            result["status"] = "FAILED"
+            result["failure_reason"] = str(e)
+            logger.error(
+                f"Session deletion failed for {session_id}: {e}",
+                extra={
+                    "event_type": "DELETION_FAILED",
+                    "session_id": session_id,
+                    "tenant_id": tenant_id,
+                    "outcome": "FAILED",
+                },
+            )
+            return result
         result["records_deleted"] = purged_db_records
+
+        # Mark the session EXPIRED so scheduled cleanup does not process it
+        # again and write another tombstone on every run.
+        try:
+            expired = self.repo.expire_session(session_id, tenant_id)
+        except Exception as e:
+            result["status"] = "FAILED"
+            result["failure_reason"] = f"Failed to mark session expired: {e}"
+            logger.error(
+                f"Session deletion failed to mark {session_id} expired: {e}",
+                extra={
+                    "event_type": "DELETION_FAILED",
+                    "session_id": session_id,
+                    "tenant_id": tenant_id,
+                    "outcome": "FAILED",
+                },
+            )
+            return result
+
+        if not expired:
+            result["status"] = "FAILED"
+            result["failure_reason"] = "Failed to mark session expired"
+            logger.error(
+                f"Session deletion failed: no session row was marked expired for {session_id}",
+                extra={
+                    "event_type": "DELETION_FAILED",
+                    "session_id": session_id,
+                    "tenant_id": tenant_id,
+                    "outcome": "FAILED",
+                },
+            )
+            return result
 
         # Step 4: Purge Temporary Identity Artifacts (24h cleanup)
         purged_identities = self.repo.purge_temporary_identity_artifacts(max_age_hours=24)
@@ -194,8 +242,16 @@ class RetentionService:
             "executed_at": now.isoformat(),
         }
 
-        # Check Legal Holds on subject
-        if self.legal_holds.is_record_held(tenant_id, session_id=session_id, subject_id=subject_id, data_class="ALL"):
+        # Check Legal Holds on subject: a tenant-wide hold blocks global erasure,
+        # and an explicit session erasure is all-or-nothing for that session.
+        if session_id:
+            blocked_by_hold = self.legal_holds.is_participant_session_held(
+                tenant_id, subject_id, session_id
+            )
+        else:
+            blocked_by_hold = self.legal_holds.is_subject_held(tenant_id, subject_id)
+
+        if blocked_by_hold:
             result["status"] = "BLOCKED_BY_HOLD"
             result["held_items"].append({
                 "subject_id": subject_id,
@@ -217,7 +273,9 @@ class RetentionService:
 
         # Purge answers and projection records across identified sessions
         for s_id in sessions_to_purge:
-            if self.legal_holds.is_record_held(tenant_id, session_id=s_id, subject_id=subject_id, data_class="ALL"):
+            if self.legal_holds.is_participant_session_held(
+                tenant_id, subject_id, s_id
+            ):
                 result["held_items"].append({
                     "session_id": s_id,
                     "subject_id": subject_id,
@@ -243,8 +301,43 @@ class RetentionService:
                     except Exception as e:
                         logger.debug(f"Participant storage delete note: {e}")
 
-                purged = self.repo.purge_participant_records(s_id, subject_id, tenant_id)
+                try:
+                    purged = self.repo.purge_participant_records(s_id, subject_id, tenant_id)
+                except Exception as e:
+                    result["status"] = "FAILED"
+                    result["failure_reason"] = str(e)
+                    logger.error(
+                        f"Participant deletion failed for {subject_id} in {s_id}: {e}",
+                        extra={
+                            "event_type": "DELETION_FAILED",
+                            "session_id": s_id,
+                            "tenant_id": tenant_id,
+                            "participant_id": subject_id,
+                            "outcome": "FAILED",
+                        },
+                    )
+                    return result
                 result["records_deleted"] += purged
+
+                try:
+                    result["records_deleted"] += self.repo.invalidate_session_aggregates(s_id)
+                    self.repo.scrub_participant_from_session_analytics(s_id, subject_id)
+                except Exception as e:
+                    result["status"] = "FAILED"
+                    result["failure_reason"] = (
+                        f"Failed to remove derived aggregates for {subject_id}: {e}"
+                    )
+                    logger.error(
+                        f"Participant aggregate erasure failed for {subject_id} in {s_id}: {e}",
+                        extra={
+                            "event_type": "DELETION_FAILED",
+                            "session_id": s_id,
+                            "tenant_id": tenant_id,
+                            "participant_id": subject_id,
+                            "outcome": "FAILED",
+                        },
+                    )
+                    return result
 
         # Purge temporary identity embedding for user
         if not dry_run:
@@ -297,6 +390,7 @@ class RetentionService:
             "total_files_deleted": 0,
             "total_bytes_deleted": 0,
             "held_sessions_skipped": 0,
+            "failed_sessions": 0,
             "details": [],
         }
 
@@ -338,6 +432,8 @@ class RetentionService:
                 summary["details"].append(del_res)
                 if del_res.get("status") == "BLOCKED_BY_HOLD":
                     summary["held_sessions_skipped"] += 1
+                elif del_res.get("status") == "FAILED":
+                    summary["failed_sessions"] += 1
                 else:
                     summary["expired_sessions_processed"] += 1
                     summary["total_records_deleted"] += del_res.get("records_deleted", 0)

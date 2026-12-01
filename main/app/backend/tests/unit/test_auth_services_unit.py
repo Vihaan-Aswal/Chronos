@@ -32,7 +32,6 @@ def db(mock_supabase: MockSupabaseClient):
             {"session_id": "s1", "tenant_id": "t1", "teacher_id": "tech", "status": "ACTIVE", "room_id": "room-1"},
             {"session_id": "s-ended", "tenant_id": "t1", "teacher_id": "tech", "status": "ENDED"},
             {"session_id": "s-expired", "tenant_id": "t1", "teacher_id": "tech", "status": "ACTIVE", "expires_at": "2020-01-01T00:00:00Z"},
-            {"id": "s-id-only", "tenant_id": "t1", "teacher_id": "tech", "status": "ACTIVE"},
             {"session_id": "s-other", "tenant_id": "t2", "teacher_id": "other", "status": "ACTIVE"},
         ]
     ).execute()
@@ -66,7 +65,7 @@ class TestMeetingTokenService:
         with pytest.raises(ValueError):
             MeetingTokenService(db)
 
-    def test_teacher_and_lookup_by_id_column(self, db):
+    def test_teacher_issuance(self, db):
         service = MeetingTokenService(db)
         token = service.generate_session_meeting_token("s1", ctx("tech"))
         assert token["role"] == "teacher"
@@ -74,8 +73,11 @@ class TestMeetingTokenService:
         payload = jwt.decode(token["token"], service.secret, algorithms=["HS256"])
         assert payload["user_id"] == "tech"
 
-        by_id = service.generate_session_meeting_token("s-id-only", ctx("tech"))
-        assert by_id["role"] == "teacher"
+    def test_session_id_must_be_the_schema_key(self, db):
+        service = MeetingTokenService(db)
+        with pytest.raises(HTTPException) as exc:
+            service.generate_session_meeting_token("s-id-only", ctx("tech"))
+        assert exc.value.status_code == 404
 
     def test_unknown_session_and_cross_tenant_are_concealed(self, db):
         service = MeetingTokenService(db)
@@ -104,7 +106,6 @@ class TestMeetingTokenService:
         assert service.generate_session_meeting_token("s1", ctx("stud", "student"))["role"] == "student"
         assert service.generate_session_meeting_token("s1", ctx("co-teach", "student"))["role"] == "teacher"
         assert service.generate_session_meeting_token("s1", ctx("member", "student"))["role"] == "student"
-        assert service.generate_session_meeting_token("s1", ctx("legacy", "student"))["role"] == "student"
 
         with pytest.raises(HTTPException) as blocked:
             service.generate_session_meeting_token("s1", ctx("blocked", "student"))
@@ -113,6 +114,12 @@ class TestMeetingTokenService:
         with pytest.raises(HTTPException) as stranger:
             service.generate_session_meeting_token("s1", ctx("stranger", "student"))
         assert stranger.value.status_code == 403
+
+    def test_legacy_users_table_does_not_grant_enrollment(self, db):
+        service = MeetingTokenService(db)
+        with pytest.raises(HTTPException) as exc:
+            service.generate_session_meeting_token("s1", ctx("legacy", "student"))
+        assert exc.value.status_code == 403
 
     def test_service_role_bypasses_tenant(self, db):
         service = MeetingTokenService(db)
@@ -161,91 +168,59 @@ class TestHMSVerification:
         assert payload["exp"] - payload["iat"] == 60
 
     def test_live_mode_uses_http_and_reports_failures(self, monkeypatch):
-        import sys
-        import types
-
-        class FakeResponse:
-            def __init__(self, status_code, payload=None):
-                self.status_code = status_code
-                self._payload = payload or {}
-
-            def json(self):
-                return self._payload
-
         calls = []
 
-        def fake_get(url, headers=None, timeout=None):
+        def fake_fetch(url, headers):
             calls.append(url)
             if url.endswith("/rooms/live-room"):
-                return FakeResponse(200, {"template_id": "tmpl-1"})
+                return 200, {"template_id": "tmpl-1"}
             if url.endswith("/templates/tmpl-1"):
-                return FakeResponse(200, {"recording": {}, "destinations": {}, "transcription": {}, "ai": {}})
-            return FakeResponse(500)
+                return 200, {"recording": {}, "destinations": {}, "transcription": {}, "ai": {}}
+            return 500, {}
 
-        monkeypatch.setitem(sys.modules, "requests", types.SimpleNamespace(get=fake_get))
         monkeypatch.delenv("ENV", raising=False)
         monkeypatch.setenv("RUN_LIVE_HMS_TESTS", "1")
         verifier = HMSComplianceVerifier(access_key="live_key", secret="secret")
+        monkeypatch.setattr(verifier, "_fetch_json", fake_fetch)
         compliant, violations, meta = verifier.verify_room_and_template_compliance(room_id="live-room")
         assert compliant is True
         assert meta["checks"]["browser_recording"] == "DISABLED"
         assert len(calls) == 2
 
     def test_live_mode_handles_provider_errors(self, monkeypatch):
-        import sys
-        import types
+        def fake_fetch(url, headers):
+            return 500, {}
 
-        class FakeResponse:
-            status_code = 500
-
-            def json(self):
-                return {}
-
-        monkeypatch.setitem(sys.modules, "requests", types.SimpleNamespace(get=lambda *a, **k: FakeResponse()))
         monkeypatch.delenv("ENV", raising=False)
         monkeypatch.setenv("RUN_LIVE_HMS_TESTS", "1")
         verifier = HMSComplianceVerifier(access_key="live_key", secret="secret")
+        monkeypatch.setattr(verifier, "_fetch_json", fake_fetch)
         compliant, violations, meta = verifier.verify_room_and_template_compliance(room_id="room")
         assert compliant is False
         assert violations
 
     def test_live_mode_template_error_and_missing_template(self, monkeypatch):
-        import sys
-        import types
+        def fake_fetch(url, headers):
+            if "/rooms/" in url:
+                return 200, {}
+            return 500, {}
 
-        class FakeResponse:
-            def __init__(self, code, payload=None):
-                self.status_code = code
-                self._payload = payload or {}
-
-            def json(self):
-                return self._payload
-
-        monkeypatch.setitem(
-            sys.modules,
-            "requests",
-            types.SimpleNamespace(
-                get=lambda url, **k: FakeResponse(200, {}) if "/rooms/" in url else FakeResponse(500)
-            ),
-        )
         monkeypatch.delenv("ENV", raising=False)
         monkeypatch.setenv("RUN_LIVE_HMS_TESTS", "1")
         verifier = HMSComplianceVerifier(access_key="live_key", secret="secret")
+        monkeypatch.setattr(verifier, "_fetch_json", fake_fetch)
         compliant, violations, _ = verifier.verify_room_and_template_compliance(room_id="room")
         assert compliant is False
         assert any("template" in v.lower() for v in violations)
 
     def test_live_mode_exception_is_captured(self, monkeypatch):
-        import sys
-        import types
-
         def boom(*_a, **_k):
             raise RuntimeError("offline")
 
-        monkeypatch.setitem(sys.modules, "requests", types.SimpleNamespace(get=boom))
         monkeypatch.delenv("ENV", raising=False)
         monkeypatch.setenv("RUN_LIVE_HMS_TESTS", "1")
         verifier = HMSComplianceVerifier(access_key="live_key", secret="secret")
+        monkeypatch.setattr(verifier, "_fetch_json", boom)
         compliant, violations, _ = verifier.verify_room_and_template_compliance(room_id="room")
         assert compliant is False
         assert "offline" in violations[0]

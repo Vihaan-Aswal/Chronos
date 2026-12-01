@@ -8,7 +8,6 @@ import JoinScreen from "../components/join-screen.jsx";
 import EngagementTracker from "../components/engagement-tracker.jsx";
 import NudgeNotification from "../components/nudge-notification.jsx";
 import HMSMeeting from "../meeting/hms-meeting.jsx";
-import useWebSocket from "../hooks/use-websocket.js";
 import StudentTopbar from "../components/student/student-topbar.jsx";
 import ReadyLayout from "../components/app/ready-layout.jsx";
 import AppHeader from "../components/app/app-header.jsx";
@@ -18,7 +17,6 @@ import AnswerSubmissionPanel from "../components/assessment/answer-submission-pa
 import StudentHealthPanel from "../components/student/student-health-panel.jsx";
 import StudentContextModal from "../components/student/student-context-modal.jsx";
 import PrivacySettingsDrawer from "../components/privacy/privacy-settings-drawer.jsx";
-import { BrowserVisibilityTracker } from "../observation/browser-visibility-tracker.js";
 import "../styles/app-system.css";
 import "../styles/readiness.css";
 import "../styles/room.css";
@@ -44,7 +42,11 @@ export default function StudentPage() {
   }
 
   const userId = user?.id || "";
-  const sessionId = params.get("sessionId") || location.state?.sessionId || "default-session";
+  const sessionId =
+    params.get("sessionId") ||
+    sessionStorage.getItem("chronos_pending_session") ||
+    location.state?.sessionId ||
+    "default-session";
   const userName = user?.email || userId || "Student";
   const readinessCompleted = location.state?.readinessCompleted === true;
 
@@ -57,6 +59,7 @@ export default function StudentPage() {
   const [isContextModalOpen, setIsContextModalOpen] = useState(false);
   const [isPrivacyDrawerOpen, setIsPrivacyDrawerOpen] = useState(false);
   const [returnToSessionPrompt, setReturnToSessionPrompt] = useState(null);
+  const [wsConnected, setWsConnected] = useState(false);
   const [visionStatus, setVisionStatus] = useState({
     cameraActive: true,
     faceDetected: true,
@@ -87,13 +90,6 @@ export default function StudentPage() {
     });
   }, []);
 
-  const wsUrl =
-    sessionId && userId
-      ? `${import.meta.env.VITE_BACKEND_WS_URL || "ws://localhost:8000"}/ws/engagement/${sessionId}`
-      : null;
-
-  const { connected: wsConnected } = useWebSocket(wsUrl || "", null);
-
   const [showDisconnect, setShowDisconnect] = useState(false);
   useEffect(() => {
     const targetVisible = inMeeting && !wsConnected;
@@ -102,63 +98,24 @@ export default function StudentPage() {
     return () => clearTimeout(t);
   }, [inMeeting, wsConnected]);
 
-  // Setup BrowserVisibilityTracker for external resource clicks, focus & return-to-session prompt
-  useEffect(() => {
-    if (!sessionId || !userId || !inMeeting) return;
-    const tenantId = sessionStorage.getItem("chronos_tenant_id") || "ten-default";
-    const BASE = import.meta.env.VITE_BACKEND_URL || "http://localhost:8000";
-
-    const handleEventProduced = (envelope) => {
-      // 1. Ingest event to server asynchronously
-      let authToken = "";
-      try {
-        const raw = sessionStorage.getItem("chronos_user");
-        if (raw) authToken = JSON.parse(raw)?.token || "";
-      } catch {
-        authToken = "";
-      }
-
-      fetch(`${BASE}/api/v1/events/ingest`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
-        },
-        body: JSON.stringify(envelope),
-      }).catch(() => {});
-
-      // 2. Return-to-session calm prompt trigger (15s to 60s away)
-      const durationMs = envelope?.payload?.duration_ms || 0;
-      if (
-        (envelope.event_type === "PAGE_VISIBLE" || envelope.event_type === "WINDOW_FOCUSED") &&
-        durationMs >= 15000
-      ) {
-        const awaySec = Math.round(durationMs / 1000);
-        setReturnToSessionPrompt({ awaySeconds: awaySec });
-
-        if (returnPromptTimeoutRef.current) clearTimeout(returnPromptTimeoutRef.current);
-        returnPromptTimeoutRef.current = setTimeout(() => {
-          setReturnToSessionPrompt(null);
-        }, 10000);
-      }
-    };
-
-    const tracker = new BrowserVisibilityTracker({
-      sessionId,
-      participantId: userId,
-      tenantId,
-      policyId: "RESOURCE_SUPPORTED_ASSESSMENT",
-      onEventProduced: handleEventProduced,
-    });
-    tracker.start();
+  const handleTrackerReady = useCallback((tracker) => {
     visibilityTrackerRef.current = tracker;
+  }, []);
 
-    return () => {
-      tracker.stop();
-      visibilityTrackerRef.current = null;
+  const handleReturnFromAway = useCallback(({ awaySeconds }) => {
+    setReturnToSessionPrompt({ awaySeconds });
+    if (returnPromptTimeoutRef.current) clearTimeout(returnPromptTimeoutRef.current);
+    returnPromptTimeoutRef.current = setTimeout(() => {
+      setReturnToSessionPrompt(null);
+    }, 10000);
+  }, []);
+
+  useEffect(
+    () => () => {
       if (returnPromptTimeoutRef.current) clearTimeout(returnPromptTimeoutRef.current);
-    };
-  }, [sessionId, userId, inMeeting]);
+    },
+    [],
+  );
 
   const handleJoin = useCallback(() => {
     setInMeeting(true);
@@ -334,6 +291,7 @@ export default function StudentPage() {
           <main className="room-stage">
             <div className="room-stage-shell">
               <HMSMeeting
+                sessionId={sessionId}
                 userName={userName}
                 role="guest"
                 onLeave={() => navigate("/", { replace: true })}
@@ -484,6 +442,9 @@ export default function StudentPage() {
                 onNudge={handleNudge}
                 onVisionStatusChange={setVisionStatus}
                 onStateChange={handleSignalChange}
+                onConnectionChange={setWsConnected}
+                onTrackerReady={handleTrackerReady}
+                onReturnFromAway={handleReturnFromAway}
               />
             </div>
           </aside>

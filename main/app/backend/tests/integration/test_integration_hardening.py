@@ -166,8 +166,11 @@ class TestIntegrationHardening:
             stored = main.repository.append_event(envelope)
             assert stored["server_sequence"] == i
 
-        # Simulate server crash/restart by wiping in-memory sequence cache
-        main.repository._session_sequences.clear()
+        # Simulate server crash/restart with a fresh repository instance. The
+        # BIGSERIAL column, not process memory, owns the sequence.
+        from repository import ChronosDomainRepository
+
+        restarted_repository = ChronosDomainRepository(main.repository.db)
 
         # Append 4th event -> should continue with sequence 4
         envelope_after_restart = EventEnvelope(
@@ -186,7 +189,7 @@ class TestIntegrationHardening:
             is_demo=False,
             payload={"sample_id": "s-4", "usable": True},
         )
-        stored_after = main.repository.append_event(envelope_after_restart)
+        stored_after = restarted_repository.append_event(envelope_after_restart)
         assert stored_after["server_sequence"] == 4
 
     def test_websocket_ticket_issuance_and_single_use(self, test_client: TestClient, hardening_db):

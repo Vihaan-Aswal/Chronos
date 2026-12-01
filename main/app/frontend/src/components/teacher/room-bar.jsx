@@ -1,3 +1,5 @@
+import { useEffect, useRef, useState } from "react";
+
 import ChronosMark from "../chronos-mark.jsx";
 import { LeaveIcon, ShieldIcon } from "../app/icons.jsx";
 
@@ -38,11 +40,36 @@ export default function RoomBar({
   onToggleStrictMode,
   simulateClassroom,
   onToggleSimulate,
+  simulateAvailable = true,
   livenessLoading,
   onCheckEngagement,
   onOpenAssessment,
   onEndSession,
 }) {
+  const [copyStatus, setCopyStatus] = useState("idle");
+  const copyResetRef = useRef(null);
+
+  useEffect(
+    () => () => {
+      if (copyResetRef.current) clearTimeout(copyResetRef.current);
+    },
+    [],
+  );
+
+  const handleCopyInvite = async () => {
+    const link = `${window.location.origin}/student?sessionId=${encodeURIComponent(sessionId)}`;
+    let nextStatus = "copied";
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error("Clipboard unavailable");
+      await navigator.clipboard.writeText(link);
+    } catch {
+      nextStatus = "failed";
+    }
+    setCopyStatus(nextStatus);
+    if (copyResetRef.current) clearTimeout(copyResetRef.current);
+    copyResetRef.current = setTimeout(() => setCopyStatus("idle"), 2000);
+  };
+
   return (
     <header className="room-bar">
       <div className="room-bar-inner">
@@ -68,6 +95,26 @@ export default function RoomBar({
         </span>
 
         <div className="room-bar-actions">
+          <button
+            type="button"
+            className="btn btn-ghost"
+            onClick={handleCopyInvite}
+            title="Copy the student invite link for this session"
+          >
+            {copyStatus === "copied"
+              ? "Copied"
+              : copyStatus === "failed"
+                ? "Copy failed"
+                : "Copy invite link"}
+          </button>
+          <span className="sr-only" role="status" aria-live="polite">
+            {copyStatus === "copied"
+              ? "Invite link copied"
+              : copyStatus === "failed"
+                ? "Could not copy invite link"
+                : ""}
+          </span>
+
           <div className="seg" role="group" aria-label="Session settings">
             <button
               type="button"
@@ -87,15 +134,17 @@ export default function RoomBar({
               <StrictIcon />
               {strictMode ? "Strict tab" : "Normal tab"}
             </button>
-            <button
-              type="button"
-              onClick={onToggleSimulate}
-              aria-pressed={simulateClassroom}
-              title="Add a simulated cohort to try the room without students"
-            >
-              <SimIcon />
-              {simulateClassroom ? "Sim on" : "Simulate"}
-            </button>
+            {simulateAvailable && (
+              <button
+                type="button"
+                onClick={onToggleSimulate}
+                aria-pressed={simulateClassroom}
+                title="Add a simulated cohort to try the room without students"
+              >
+                <SimIcon />
+                {simulateClassroom ? "Sim on" : "Simulate"}
+              </button>
+            )}
           </div>
 
           <button

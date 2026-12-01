@@ -38,7 +38,7 @@ jobs:
           ENV: test
           MOCK_AUTH: "1"
         run: |
-          .venv/bin/python -m pytest -m "not integration and not load" -q \
+          .venv/bin/python -m pytest -m "not load" -q \
             --cov=. --cov-report=term --cov-report=xml --cov-report=json --cov-fail-under=80
       - name: Coverage summary
         if: always()

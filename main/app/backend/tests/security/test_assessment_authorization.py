@@ -481,16 +481,16 @@ class TestAssessmentAuthorizationSecurity:
         )
         valid_url = access.json()["access_url"]
 
-        # Verify valid download works
-        valid_dl = client.get(valid_url)
+        # Verify valid download works (downloads now require authentication)
+        valid_dl = client.get(valid_url, headers=student_headers)
         assert valid_dl.status_code == 200
 
         # Tampered signature
         tampered_url = valid_url[:-8] + "00000000"
-        tampered_resp = client.get(tampered_url)
+        tampered_resp = client.get(tampered_url, headers=student_headers)
         assert tampered_resp.status_code == 403
 
         # Expired timestamp
         expired_url = valid_url.replace("expires_at=", "expires_at=1000000&orig=")
-        expired_resp = client.get(expired_url)
+        expired_resp = client.get(expired_url, headers=student_headers)
         assert expired_resp.status_code == 403

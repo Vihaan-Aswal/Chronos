@@ -2,10 +2,11 @@
 Chronos W1 Domain Models, Enums & Lifecycle Validators
 """
 from __future__ import annotations
-from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, Field
+
+from contracts import PolicyId
 
 
 class TenantRole(str, Enum):
@@ -20,13 +21,6 @@ class SessionStatus(str, Enum):
     ACTIVE = "ACTIVE"
     ENDED = "ENDED"
     EXPIRED = "EXPIRED"
-
-
-class PolicyId(str, Enum):
-    CLASSROOM = "CLASSROOM"
-    RESOURCE_SUPPORTED_ASSESSMENT = "RESOURCE_SUPPORTED_ASSESSMENT"
-    SUPERVISED_ASSESSMENT = "SUPERVISED_ASSESSMENT"
-    NO_ANALYTICS = "NO_ANALYTICS"
 
 
 class ParticipantRole(str, Enum):
@@ -137,6 +131,10 @@ class SessionCreateRequest(BaseModel):
 
 class SessionAdmissionRequest(BaseModel):
     consent_granted: bool = True
+
+
+class RoleSelectionRequest(BaseModel):
+    role: str  # only "teacher" or "student"; admin is never self-selectable
 
 
 class WSTicketRequest(BaseModel):

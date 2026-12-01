@@ -427,10 +427,116 @@ def test_session_analytics_routes(client, db):
     admin_list = client.get(f"/session/analytics/list?teacher_id={TEACHER}", headers=_token(ADMIN, "admin"))
     assert admin_list.status_code == 200
 
-    assert client.get("/session/ses-missing/analytics", headers=_token()).json() == {"exists": False}
+    assert client.get("/session/ses-missing/analytics", headers=_token()).status_code == 404
     detail = client.get("/session/ses-rt-active/analytics", headers=_token())
     assert detail.json()["exists"] is True
     assert client.get("/session/ses-rt-other-teacher/analytics", headers=_token()).status_code == 403
+
+
+def test_session_analytics_save_is_one_row_per_session(client, db):
+    payload = {
+        "session_id": "ses-rt-active",
+        "start_time": "2026-08-20T10:00:00Z",
+        "end_time": "2026-08-20T11:00:00Z",
+        "duration_minutes": 60,
+        "avg_engagement_score": 80,
+        "total_students": 3,
+        "metrics_timeline": [],
+        "at_risk_students": [],
+    }
+    assert client.post("/session/save-analytics", headers=_token(), json=payload).status_code == 200
+
+    second = {**payload, "avg_engagement_score": 55, "total_students": 2}
+    assert client.post("/session/save-analytics", headers=_token(), json=second).status_code == 200
+
+    rows = db.table("session_analytics").select("*").eq("session_id", "ses-rt-active").execute().data
+    assert len(rows) == 1
+    assert rows[0]["avg_engagement_score"] == 55
+    assert rows[0]["total_students"] == 2
+
+
+def test_session_analytics_cannot_read_orphaned_rows(client, db):
+    db.table("session_analytics").insert(
+        {
+            "id": "analytics-orphan",
+            "session_id": "ses-orphan-analytics",
+            "tenant_id": TENANT,
+            "teacher_id": TEACHER,
+            "start_time": "2026-08-20T10:00:00Z",
+            "end_time": "2026-08-20T11:00:00Z",
+            "duration_minutes": 60,
+            "avg_engagement_score": 80,
+            "total_students": 1,
+            "metrics_timeline": [],
+            "at_risk_students": [],
+        }
+    ).execute()
+
+    res = client.get("/session/ses-orphan-analytics/analytics", headers=_token())
+    assert res.status_code == 404
+
+
+def _analytics_payload(session_id: str, avg_score: float = 80) -> dict:
+    return {
+        "session_id": session_id,
+        "start_time": "2026-08-20T10:00:00Z",
+        "end_time": "2026-08-20T11:00:00Z",
+        "duration_minutes": 60,
+        "avg_engagement_score": avg_score,
+        "total_students": 3,
+        "metrics_timeline": [],
+        "at_risk_students": [],
+    }
+
+
+def test_save_analytics_requires_an_owned_real_session(client, db):
+    missing = client.post(
+        "/session/save-analytics",
+        headers=_token(),
+        json=_analytics_payload("ses-missing-analytics"),
+    )
+    assert missing.status_code == 404
+
+    other_teacher = client.post(
+        "/session/save-analytics",
+        headers=_token(),
+        json=_analytics_payload("ses-rt-other-teacher"),
+    )
+    assert other_teacher.status_code == 403
+
+    assert db.table("session_analytics").select("*").execute().data == []
+
+
+def test_default_session_analytics_is_teacher_and_tenant_scoped(client, db):
+    saved = client.post(
+        "/session/save-analytics",
+        headers=_token(),
+        json=_analytics_payload("default-session", avg_score=77),
+    )
+    assert saved.status_code == 200
+
+    rows = (
+        db.table("session_analytics")
+        .select("*")
+        .eq("session_id", "default-session")
+        .execute()
+        .data
+    )
+    assert len(rows) == 1
+    assert rows[0]["teacher_id"] == TEACHER
+    assert rows[0]["tenant_id"] == TENANT
+
+    own = client.get("/session/default-session/analytics", headers=_token())
+    assert own.status_code == 200
+    assert own.json()["exists"] is True
+    assert own.json()["analytics"][0]["avg_engagement_score"] == 77
+
+    other = client.get(
+        "/session/default-session/analytics",
+        headers=_token(OTHER_TEACHER, "teacher"),
+    )
+    assert other.status_code == 200
+    assert other.json()["exists"] is False
 
 
 def test_deprecated_session_controls(client, db):
@@ -524,8 +630,10 @@ def test_liveness_trigger(client, db):
     targeted = client.post("/liveness/trigger", headers=_token(), json={"session_id": "ses-rt-active", "user_id": STUDENT})
     assert targeted.status_code == 200
     assert len(targeted.json()["actions"]) == 2
+    assert targeted.json()["nonce"]
+    # Without a real session there is no roster, so no answerable challenge exists.
     broadcast = client.post("/liveness/trigger", headers=_token(), json={"session_id": "default-session"})
-    assert broadcast.status_code == 200
+    assert broadcast.status_code == 400
 
 
 # ---------------------------------------------------------------------------
@@ -569,7 +677,7 @@ def test_event_ingest_validation(client, db):
 
 def test_events_read_and_teacher_note_redaction(client, db):
     assert client.get("/api/v1/sessions/ses-missing/events", headers=_token()).status_code == 404
-    db.table("events").insert(
+    db.table("session_events").insert(
         [
             {"event_id": "e-own", "session_id": "ses-rt-active", "participant_id": STUDENT, "event_type": "OBSERVATION_SAMPLE", "server_sequence": 1},
             {"event_id": "e-other", "session_id": "ses-rt-active", "participant_id": OTHER_STUDENT, "event_type": "OBSERVATION_SAMPLE", "server_sequence": 2},
@@ -610,23 +718,43 @@ def test_participant_projections(client, db):
 # ---------------------------------------------------------------------------
 
 def test_storage_download_signature_paths(client, db):
-    path = "tenants/ten-rt-1/artifacts/paper.pdf"
+    path = "sessions/ses-rt-active/resources/res-rt-paper_paper.pdf"
+    main.repository.upsert_resource_projection(
+        {
+            "resource_id": "res-rt-paper",
+            "session_id": "ses-rt-active",
+            "type": "uploaded_pdf",
+            "title": "Paper",
+            "storage_path": path,
+            "created_by": TEACHER,
+        }
+    )
     main.storage_service.upload_file(path, PDF, "application/pdf", validate=False)
     signed = main.storage_service.create_signed_url(path)
     query = urllib.parse.parse_qs(urllib.parse.urlparse(signed).query)
+    headers = _token()
     ok = client.get(
         "/api/v1/storage/download",
         params={"path": path, "expires_at": query["expires_at"][0], "signature": query["signature"][0]},
+        headers=headers,
     )
     assert ok.status_code == 200
     assert ok.content == PDF
     assert ok.headers["content-type"].startswith("application/pdf")
 
-    bad = client.get("/api/v1/storage/download", params={"path": path, "expires_at": query["expires_at"][0], "signature": "nope"})
+    bad = client.get(
+        "/api/v1/storage/download",
+        params={"path": path, "expires_at": query["expires_at"][0], "signature": "nope"},
+        headers=headers,
+    )
     assert bad.status_code == 403
-    expired = client.get("/api/v1/storage/download", params={"path": path, "expires_at": 1, "signature": query["signature"][0]})
+    expired = client.get(
+        "/api/v1/storage/download",
+        params={"path": path, "expires_at": 1, "signature": query["signature"][0]},
+        headers=headers,
+    )
     assert expired.status_code == 403
-    missing_path = "tenants/ten-rt-1/artifacts/absent.pdf"
+    missing_path = "sessions/ses-rt-active/resources/res-missing_absent.pdf"
     missing_signed = main.storage_service.create_signed_url(missing_path)
     missing_query = urllib.parse.parse_qs(urllib.parse.urlparse(missing_signed).query)
     missing = client.get(
@@ -636,8 +764,14 @@ def test_storage_download_signature_paths(client, db):
             "expires_at": missing_query["expires_at"][0],
             "signature": missing_query["signature"][0],
         },
+        headers=headers,
     )
     assert missing.status_code == 404
+    unauthenticated = client.get(
+        "/api/v1/storage/download",
+        params={"path": path, "expires_at": query["expires_at"][0], "signature": query["signature"][0]},
+    )
+    assert unauthenticated.status_code == 401
 
 
 def test_resource_upload_link_list_access_delete(client, db):

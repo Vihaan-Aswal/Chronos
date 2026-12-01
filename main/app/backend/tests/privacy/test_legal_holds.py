@@ -21,6 +21,15 @@ def test_legal_hold_lifecycle_and_deletion_protection(test_client, mock_supabase
     admin_token = generate_test_jwt(user_id="usr-admin-hold", tenant_id=tenant_id, role="admin")
     headers = {"Authorization": f"Bearer {admin_token}"}
 
+    mock_supabase.table("sessions").insert(
+        {
+            "session_id": session_id,
+            "tenant_id": tenant_id,
+            "teacher_id": "usr-teacher-hold",
+            "status": "ENDED",
+        }
+    ).execute()
+
     # 1. Apply Legal Hold on session
     future_date = (datetime.now(timezone.utc) + timedelta(days=365)).isoformat()
     hold_payload = {

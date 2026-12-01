@@ -63,7 +63,7 @@ class TestRateLimitingSecurity:
             res = client.post(
                 "/liveness/trigger",
                 headers=headers,
-                json={"session_id": "ses-alpha-1"},
+                json={"session_id": "ses-alpha-1", "user_id": "usr-stud-rl"},
             )
             status_codes.append(res.status_code)
 
@@ -74,7 +74,7 @@ class TestRateLimitingSecurity:
         res_429 = client.post(
             "/liveness/trigger",
             headers=headers,
-            json={"session_id": "ses-alpha-1"},
+            json={"session_id": "ses-alpha-1", "user_id": "usr-stud-rl"},
         )
         assert res_429.status_code == 429
         assert "Retry-After" in res_429.headers

@@ -124,6 +124,7 @@ class MockTableQueryBuilder:
         self._lte_filters: List[tuple[str, Any]] = []
         self._lt_filters: List[tuple[str, Any]] = []
         self._in_filters: List[tuple[str, List[Any]]] = []
+        self._is_filters: List[tuple[str, Any]] = []
         self._or_filters: List[str] = []
         self._pending_insert: Optional[List[Dict[str, Any]]] = None
         self._pending_upsert: Optional[List[Dict[str, Any]]] = None
@@ -158,6 +159,10 @@ class MockTableQueryBuilder:
 
     def in_(self, column: str, values: List[Any]):
         self._in_filters.append((column, list(values)))
+        return self
+
+    def is_(self, column: str, value: Any):
+        self._is_filters.append((column, value))
         return self
 
     def or_(self, filter_expr: str):
@@ -207,12 +212,25 @@ class MockTableQueryBuilder:
                 return False
             if not all(row.get(col) in vals for col, vals in self._in_filters):
                 return False
+            for col, val in self._is_filters:
+                expected = None if val in (None, "null") else val
+                if row.get(col) != expected:
+                    return False
             return True
 
         if self._pending_insert is not None:
             saved = []
             for r in self._pending_insert:
                 row = dict(r)
+                if self.table_name == "session_events" and "server_sequence" not in row:
+                    same_session = [
+                        e for e in table_rows if e.get("session_id") == row.get("session_id")
+                    ]
+                    row["server_sequence"] = (
+                        max((e.get("server_sequence") or 0) for e in same_session)
+                        if same_session
+                        else 0
+                    ) + 1
                 if (
                     "id" not in row
                     and "session_id" not in row
@@ -245,19 +263,10 @@ class MockTableQueryBuilder:
                 row = dict(r)
                 match_idx = None
                 for idx, existing in enumerate(table_rows):
-                    # Composite key for consent_records: (tenant_id, session_id, subject_id, scope) or consent_id
+                    # Real Postgres upsert only conflicts on the primary key by default.
                     if "consent_id" in row and existing.get("consent_id") == row["consent_id"]:
                         match_idx = idx
                         break
-                    if "tenant_id" in row and "subject_id" in row and "scope" in row and self.table_name == "consent_records":
-                        if (
-                            existing.get("tenant_id") == row["tenant_id"]
-                            and existing.get("subject_id") == row["subject_id"]
-                            and existing.get("scope") == row["scope"]
-                            and existing.get("session_id") == row.get("session_id")
-                        ):
-                            match_idx = idx
-                            break
                     # Composite key: (session_id, participant_id) for participant_projections
                     if "session_id" in row and "participant_id" in row:
                         if (
@@ -359,6 +368,9 @@ class MockTableQueryBuilder:
             filtered = [r for r in filtered if r.get(col) is not None and str(r.get(col)) < str(val)]
         for col, vals in self._in_filters:
             filtered = [r for r in filtered if r.get(col) in vals]
+        for col, val in self._is_filters:
+            expected = None if val in (None, "null") else val
+            filtered = [r for r in filtered if r.get(col) == expected]
 
         # Process simple .or_("a.eq.1,b.is.null")
         for or_clause in self._or_filters:
@@ -477,6 +489,40 @@ class MockStorageClient:
         self._buckets.clear()
 
 
+class MockUserResponse:
+    """Mirrors supabase-py's UserResponse shape closely enough for the verifier."""
+
+    def __init__(self, user: Dict[str, Any]):
+        self.user = user
+
+
+class MockAuthAdminAPI:
+    def __init__(self):
+        self.updated_users: List[tuple[str, Dict[str, Any]]] = []
+
+    def update_user_by_id(self, user_id: str, attributes: Dict[str, Any]):
+        self.updated_users.append((user_id, attributes))
+        return MockUserResponse({"id": user_id, **attributes})
+
+
+class MockAuthClient:
+    def __init__(self):
+        self.admin = MockAuthAdminAPI()
+        self.users: Dict[str, Dict[str, Any]] = {}
+        self.get_user_calls = 0
+
+    def get_user(self, token: str):
+        self.get_user_calls += 1
+        if token not in self.users:
+            raise Exception("Invalid JWT")
+        return MockUserResponse(self.users[token])
+
+    def reset(self):
+        self.users.clear()
+        self.get_user_calls = 0
+        self.admin.updated_users.clear()
+
+
 class MockSupabaseClient:
     """Thread-safe in-memory database simulation for Supabase queries."""
 
@@ -491,7 +537,6 @@ class MockSupabaseClient:
             "session_events": [],
             "participant_projections": [],
             "finalized_windows": [],
-            "session_cases": [],
             "session_summaries": [],
             "resource_projections": [],
             "answer_projections": [],
@@ -509,6 +554,7 @@ class MockSupabaseClient:
             "session_analytics": [],
         }
         self.storage = MockStorageClient()
+        self.auth = MockAuthClient()
 
     def table(self, name: str) -> MockTableQueryBuilder:
         return MockTableQueryBuilder(name, self.store)
@@ -517,6 +563,7 @@ class MockSupabaseClient:
         for k in self.store:
             self.store[k].clear()
         self.storage.reset()
+        self.auth.reset()
 
 
 

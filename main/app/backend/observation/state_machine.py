@@ -3,23 +3,11 @@ Chronos Pure Observation State Machine
 Domain Subsystem: Observation & State Machine
 """
 from __future__ import annotations
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any, Dict, List, Optional, Union
 
 from .config import ObservationClockConfig, get_config
-
-
-def _normalize_dt(dt_val: Optional[Union[datetime, str]]) -> Optional[datetime]:
-    if dt_val is None:
-        return None
-    if isinstance(dt_val, str):
-        try:
-            dt_val = datetime.fromisoformat(dt_val.replace("Z", "+00:00"))
-        except Exception:
-            return None
-    if dt_val.tzinfo is None:
-        dt_val = dt_val.replace(tzinfo=timezone.utc)
-    return dt_val
+from time_utils import normalize_optional_dt
 
 
 class ObservationStateMachine:
@@ -72,7 +60,7 @@ class ObservationStateMachine:
         """
         Pure state step function: (CurrentState, WindowPayload) -> TransitionResult
         """
-        current_dt = _normalize_dt(
+        current_dt = normalize_optional_dt(
             timestamp
             or window_payload.get("window_end")
             or window_payload.get("occurred_at")
@@ -82,7 +70,7 @@ class ObservationStateMachine:
         stale_expired = False
         # 1. Check stale evidence expiry (Invariant 10: 300s of continuous NO_DATA resets warning streak)
         if self.no_data_start_time is not None and current_dt is not None:
-            start_dt = _normalize_dt(self.no_data_start_time)
+            start_dt = normalize_optional_dt(self.no_data_start_time)
             if start_dt is not None:
                 elapsed_sec = (current_dt - start_dt).total_seconds()
                 if elapsed_sec >= self.config.stale_evidence_timeout_sec:

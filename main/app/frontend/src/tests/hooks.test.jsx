@@ -2,15 +2,17 @@ import { act, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const ticketMock = vi.fn();
-const tokenMock = vi.fn();
 vi.mock("../api/ws-auth.js", () => ({
   getWebSocketTicket: (...args) => ticketMock(...args),
-  getAuthToken: (...args) => tokenMock(...args),
+  getAuthToken: () => "",
 }));
 
 import useWebSocket from "../hooks/use-websocket.js";
 import useTeacherWebSocket from "../hooks/use-teacher-websocket.js";
-import useClassroomSimulator, { isSimulatedStudentId } from "../hooks/use-classroom-simulator.js";
+import useClassroomSimulator, {
+  canRunClassroomSimulator,
+  isSimulatedStudentId,
+} from "../hooks/use-classroom-simulator.js";
 
 class FakeWebSocket {
   static CONNECTING = 0;
@@ -51,13 +53,14 @@ function latestSocket() {
 
 beforeEach(() => {
   FakeWebSocket.instances = [];
+  sessionStorage.clear();
   vi.stubGlobal("WebSocket", FakeWebSocket);
   ticketMock.mockReset().mockResolvedValue("wst_test");
-  tokenMock.mockReset().mockReturnValue("");
 });
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
   vi.useRealTimers();
 });
 
@@ -77,12 +80,23 @@ describe("useWebSocket", () => {
     expect(onMessage).toHaveBeenCalledWith({ type: "hello" });
   });
 
-  it("requests a teacher ticket for teacher URLs and uses tokens when ticket acquisition fails", async () => {
-    ticketMock.mockRejectedValue(new Error("nope"));
-    tokenMock.mockReturnValue("fallback-token");
+  it("retries the ticket without putting a token in the URL", async () => {
+    vi.useFakeTimers();
+    ticketMock
+      .mockRejectedValueOnce(new Error("nope"))
+      .mockResolvedValue("wst_retry");
     renderHook(() => useWebSocket("ws://api/ws/teacher/ses-1?x=1"));
-    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
-    expect(latestSocket().url).toBe("ws://api/ws/teacher/ses-1?x=1&token=fallback-token");
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(FakeWebSocket.instances).toHaveLength(0);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2500);
+    });
+    expect(FakeWebSocket.instances).toHaveLength(1);
+    expect(latestSocket().url).toBe("ws://api/ws/teacher/ses-1?x=1&ticket=wst_retry");
     expect(ticketMock).toHaveBeenCalledWith("ses-1", "teacher");
   });
 
@@ -118,6 +132,14 @@ describe("useWebSocket", () => {
     act(() => result.current.send({ b: 2 }));
     expect(consoleSpy).toHaveBeenCalledWith("WS send error:", expect.any(Error));
     consoleSpy.mockRestore();
+  });
+
+  it("keeps the send callback stable across renders", async () => {
+    const { result, rerender } = renderHook(() => useWebSocket("ws://api/ws/engagement/ses-1"));
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+    const firstSend = result.current.send;
+    rerender();
+    expect(result.current.send).toBe(firstSend);
   });
 
   it("reconnects after close and disconnects on unmount", async () => {
@@ -238,20 +260,62 @@ describe("useTeacherWebSocket", () => {
     consoleSpy.mockRestore();
   });
 
-  it("falls back to a token and reconnects on close", async () => {
+  it("reads WINDOW_FINALIZED state from payload and projection", async () => {
+    const { result } = renderHook(() => useTeacherWebSocket("ses-1"));
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+    const ws = latestSocket();
+    act(() => ws.open());
+
+    act(() =>
+      ws.emit({
+        type: "WINDOW_FINALIZED",
+        user_id: "u-nested",
+        timestamp: "t-nested",
+        payload: {
+          warning_streak: 4,
+          clean_streak: 0,
+          observation_state: "VALID",
+          classification: "VALID_WARNING",
+          attention_pattern: "DISTRACTED",
+        },
+        projection: {
+          case_state: "ACTION_REQUIRED",
+          warning_streak: 4,
+        },
+      }),
+    );
+
+    expect(result.current.students["u-nested"]).toMatchObject({
+      warningStreak: 4,
+      cleanStreak: 0,
+      observationState: "VALID",
+      classification: "VALID_WARNING",
+      attentionPattern: "DISTRACTED",
+      caseState: "ACTION_REQUIRED",
+      timestamp: "t-nested",
+    });
+  });
+
+  it("retries the ticket and reconnects on close", async () => {
     vi.useFakeTimers();
-    ticketMock.mockRejectedValue(new Error("no ticket"));
-    tokenMock.mockReturnValue("tok");
+    ticketMock
+      .mockRejectedValueOnce(new Error("no ticket"))
+      .mockResolvedValue("wst_test");
     renderHook(() => useTeacherWebSocket("ses-2"));
     await act(async () => {
       await Promise.resolve();
+      await Promise.resolve();
     });
-    expect(latestSocket().url).toBe("ws://localhost:8000/ws/teacher/ses-2?token=tok");
+    expect(FakeWebSocket.instances).toHaveLength(0);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2500);
+    });
+    expect(latestSocket().url).toBe("ws://localhost:8000/ws/teacher/ses-2?ticket=wst_test");
     const ws = latestSocket();
     act(() => ws.onclose());
     await act(async () => {
-      vi.advanceTimersByTime(2500);
-      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(2500);
     });
     expect(FakeWebSocket.instances.length).toBeGreaterThan(1);
   });
@@ -265,6 +329,37 @@ describe("useTeacherWebSocket", () => {
 });
 
 describe("useClassroomSimulator", () => {
+  it("gates the simulator behind the dev flag and a teacher session", () => {
+    expect(
+      canRunClassroomSimulator({
+        isProduction: true,
+        enabledFlag: "true",
+        role: "teacher",
+      }),
+    ).toBe(false);
+    expect(
+      canRunClassroomSimulator({
+        isProduction: false,
+        enabledFlag: undefined,
+        role: "teacher",
+      }),
+    ).toBe(false);
+    expect(
+      canRunClassroomSimulator({
+        isProduction: false,
+        enabledFlag: "true",
+        role: "student",
+      }),
+    ).toBe(false);
+    expect(
+      canRunClassroomSimulator({
+        isProduction: false,
+        enabledFlag: "true",
+        role: "teacher",
+      }),
+    ).toBe(true);
+  });
+
   it("identifies simulated ids", () => {
     expect(isSimulatedStudentId("usr-sim-01")).toBe(true);
     expect(isSimulatedStudentId("sim_x")).toBe(true);
@@ -274,9 +369,13 @@ describe("useClassroomSimulator", () => {
 
   it("opens 50 sockets and streams metrics", async () => {
     vi.useFakeTimers();
+    vi.stubEnv("VITE_ENABLE_CLASSROOM_SIMULATOR", "true");
+    sessionStorage.setItem("chronos_role", "teacher");
     renderHook(() => useClassroomSimulator("ses-1", true));
     expect(FakeWebSocket.instances).toHaveLength(50);
-    expect(latestSocket().url).toContain("/ws/engagement/ses-1?token=mock-jwt:usr-sim-50");
+    expect(latestSocket().url).toContain(
+      "/ws/engagement/ses-1?token=mock-jwt:usr-sim-50:ten-00000001:student",
+    );
 
     const ws = FakeWebSocket.instances[0];
     act(() => ws.open());
@@ -286,6 +385,7 @@ describe("useClassroomSimulator", () => {
     expect(message).toMatchObject({
       type: "metrics",
       session_id: "ses-1",
+      tenant_id: "ten-00000001",
       user_id: "usr-sim-01",
       is_simulated: true,
       is_demo: true,
@@ -300,10 +400,86 @@ describe("useClassroomSimulator", () => {
     const last = JSON.parse(outage.sent[outage.sent.length - 1]);
     expect(last.score).toBeGreaterThanOrEqual(0.1);
     expect(outage.sent.length).toBe(15);
+    expect(last.payload).toMatchObject({
+      usable: false,
+      camera_active: true,
+      cue_away: false,
+      technical_reasons: expect.arrayContaining(["NETWORK_DISCONNECTED"]),
+    });
+  });
+
+  it("uses the signed-in user's tenant id for simulator sockets", () => {
+    vi.useFakeTimers();
+    vi.stubEnv("VITE_ENABLE_CLASSROOM_SIMULATOR", "true");
+    sessionStorage.setItem("chronos_role", "teacher");
+    sessionStorage.setItem(
+      "chronos_user",
+      JSON.stringify({ app_metadata: { tenant_id: "ten-custom-01" } }),
+    );
+
+    renderHook(() => useClassroomSimulator("ses-1", true));
+
+    expect(latestSocket().url).toContain(
+      "mock-jwt:usr-sim-50:ten-custom-01:student",
+    );
+    const ws = FakeWebSocket.instances[0];
+    act(() => ws.open());
+    act(() => vi.advanceTimersByTime(1000));
+    expect(JSON.parse(ws.sent[0]).tenant_id).toBe("ten-custom-01");
+  });
+
+  it("emits classifier-ready cue-away samples for distracted students", () => {
+    vi.useFakeTimers();
+    vi.stubEnv("VITE_ENABLE_CLASSROOM_SIMULATOR", "true");
+    sessionStorage.setItem("chronos_role", "teacher");
+
+    renderHook(() => useClassroomSimulator("ses-1", true));
+
+    // Student 4 is in its distracted phase on the first tick.
+    const ws = FakeWebSocket.instances[3];
+    act(() => ws.open());
+    act(() => vi.advanceTimersByTime(1000));
+    const { payload } = JSON.parse(ws.sent[0]);
+
+    expect(payload.yaw_deg).toBeLessThanOrEqual(-20);
+    expect(payload.cue_away).toBe(true);
+    expect(payload.orientation_away).toBe(true);
+    expect(payload.usable).toBe(true);
+    expect(payload.camera_active).toBe(true);
+    expect(payload.technical_reasons).toEqual([]);
+
+    // Matches UsableSegmentClassifier: a usable segment with a top-level cue
+    // or a yaw beyond the 20-degree threshold is cue-away.
+    expect(
+      payload.usable &&
+        (payload.cue_away || Math.abs(payload.yaw_deg) >= 20),
+    ).toBe(true);
+
+    act(() => vi.advanceTimersByTime(1000));
+    const technical = JSON.parse(ws.sent[1]).payload;
+    expect(technical).toMatchObject({
+      usable: false,
+      camera_active: false,
+      cue_away: false,
+    });
+  });
+
+  it("does not open sockets without the flag or for a student", () => {
+    sessionStorage.setItem("chronos_role", "teacher");
+    renderHook(() => useClassroomSimulator("ses-1", true));
+    expect(FakeWebSocket.instances).toHaveLength(0);
+    expect(FakeWebSocket.instances.some((ws) => ws.url.includes("mock-jwt:"))).toBe(false);
+
+    vi.stubEnv("VITE_ENABLE_CLASSROOM_SIMULATOR", "true");
+    sessionStorage.setItem("chronos_role", "student");
+    renderHook(() => useClassroomSimulator("ses-1", true));
+    expect(FakeWebSocket.instances).toHaveLength(0);
   });
 
   it("closes sockets when disabled or unmounted", () => {
     vi.useFakeTimers();
+    vi.stubEnv("VITE_ENABLE_CLASSROOM_SIMULATOR", "true");
+    sessionStorage.setItem("chronos_role", "teacher");
     const { rerender, unmount } = renderHook(
       ({ enabled }) => useClassroomSimulator("ses-1", enabled),
       { initialProps: { enabled: true } },

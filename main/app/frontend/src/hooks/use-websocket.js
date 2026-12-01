@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from "react";
-import { getWebSocketTicket, getAuthToken } from "../api/ws-auth.js";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { getWebSocketTicket } from "../api/ws-auth.js";
 
 /**
  * Generic WebSocket hook with ticket-based auto-reconnect.
@@ -24,22 +24,21 @@ export default function useWebSocket(url, onMessage = null) {
 
       try {
         let finalUrl = url;
-        // If url doesn't already contain ticket or token, attempt ticket acquisition if sessionId is present
-        if (!finalUrl.includes("ticket=") && !finalUrl.includes("token=")) {
+        // Only tickets are admitted; a failed ticket retries on the normal timer.
+        if (!finalUrl.includes("ticket=")) {
           const match = finalUrl.match(/\/ws\/(?:engagement|teacher)\/([^/?#]+)/);
           if (match && match[1]) {
             const sessionId = match[1];
             const channel = finalUrl.includes("/ws/teacher/") ? "teacher" : "engagement";
             try {
               const ticket = await getWebSocketTicket(sessionId, channel);
+              if (!isMounted) return;
               const delimiter = finalUrl.includes("?") ? "&" : "?";
               finalUrl = `${finalUrl}${delimiter}ticket=${ticket}`;
             } catch {
-              const token = getAuthToken();
-              if (token) {
-                const delimiter = finalUrl.includes("?") ? "&" : "?";
-                finalUrl = `${finalUrl}${delimiter}token=${token}`;
-              }
+              if (!isMounted) return;
+              reconnectRef.current = setTimeout(connect, 2500);
+              return;
             }
           }
         }
@@ -92,7 +91,7 @@ export default function useWebSocket(url, onMessage = null) {
     };
   }, [url]);
 
-  const send = (data) => {
+  const send = useCallback((data) => {
     try {
       if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
         wsRef.current.send(JSON.stringify(data));
@@ -100,7 +99,7 @@ export default function useWebSocket(url, onMessage = null) {
     } catch (err) {
       console.error("WS send error:", err);
     }
-  };
+  }, []);
 
   return { connected, send };
 }

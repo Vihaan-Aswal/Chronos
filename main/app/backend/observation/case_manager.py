@@ -4,25 +4,10 @@ Domain Subsystem: Observation & State Machine
 """
 from __future__ import annotations
 from datetime import datetime, timezone, timedelta
-from typing import Any, Dict, List, Optional, Set, Tuple, Union
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from .policy_router import PolicyRouter
-
-
-def _parse_iso_dt(dt_val: Optional[Union[datetime, str]]) -> datetime:
-    if dt_val is None:
-        return datetime.now(timezone.utc)
-    if isinstance(dt_val, datetime):
-        if dt_val.tzinfo is None:
-            return dt_val.replace(tzinfo=timezone.utc)
-        return dt_val
-    try:
-        dt = datetime.fromisoformat(str(dt_val).replace("Z", "+00:00"))
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        return dt
-    except Exception:
-        return datetime.now(timezone.utc)
+from time_utils import parse_iso_datetime
 
 
 class CaseManager:
@@ -134,8 +119,8 @@ class CaseManager:
                         c["event_ids"].append(evt_id)
                     c["last_updated_at"] = occurred_at
                     try:
-                        start_dt = _parse_iso_dt(c["started_at"])
-                        cur_dt = _parse_iso_dt(occurred_at)
+                        start_dt = parse_iso_datetime(c["started_at"], fallback_now=True)
+                        cur_dt = parse_iso_datetime(occurred_at, fallback_now=True)
                         c["duration_ms"] = max(0, int((cur_dt - start_dt).total_seconds() * 1000))
                     except Exception:
                         pass
@@ -238,7 +223,7 @@ class CaseManager:
                     is_tech = True
 
             if is_tech:
-                dt = _parse_iso_dt(evt.get("occurred_at"))
+                dt = parse_iso_datetime(evt.get("occurred_at"), fallback_now=True)
                 evt_id = evt.get("event_id") or ""
                 technical_records.append((dt, pid, evt_id))
 

@@ -3,7 +3,6 @@ Chronos Domain Repository Layer
 Encapsulates Supabase data operations with multi-tenant isolation, atomic updates,
 session lifecycle invariants, append-only event store, and deterministic projections.
 """
-import threading
 import uuid
 from datetime import datetime, timezone, timedelta
 from typing import Any, Dict, List, Optional
@@ -12,14 +11,16 @@ from projections.engine import ProjectionEngine
 
 logger = get_logger("chronos.repository")
 
+# Supabase/PostgREST caps a single select. Keyset pagination below walks the
+# whole stream in pages so long sessions are never silently truncated.
+EVENT_PAGE_SIZE = 5000
+
 
 class ChronosDomainRepository:
     """Production & Mock compatible Domain Data Access Layer for W1 and W2."""
 
     def __init__(self, supabase_client: Any):
         self.db = supabase_client
-        self._session_sequences: Dict[str, int] = {}
-        self._lock = threading.Lock()
 
     # -----------------------------------------------------------------------
     # W1 Tenancy, Sessions & Membership
@@ -37,16 +38,6 @@ class ChronosDomainRepository:
                 .eq("user_id", user_id)
                 .execute()
             )
-            if res.data:
-                return res.data[0]
-            # Fallback to users table
-            res = (
-                self.db.table("users")
-                .select("*")
-                .eq("tenant_id", tenant_id)
-                .eq("user_id", user_id)
-                .execute()
-            )
             return res.data[0] if res.data else None
         except Exception as e:
             logger.warning(f"Error checking tenant membership: {e}")
@@ -57,11 +48,12 @@ class ChronosDomainRepository:
     ) -> Optional[Dict[str, Any]]:
         """Fetch session by ID with optional tenant isolation."""
         try:
-            query = self.db.table("sessions").select("*")
-            # Support both session_id and id columns
-            res = query.eq("session_id", session_id).execute()
-            if not res.data:
-                res = self.db.table("sessions").select("*").eq("id", session_id).execute()
+            res = (
+                self.db.table("sessions")
+                .select("*")
+                .eq("session_id", session_id)
+                .execute()
+            )
             if not res.data:
                 return None
             session = res.data[0]
@@ -74,7 +66,7 @@ class ChronosDomainRepository:
 
     def create_session(self, session_data: Dict[str, Any]) -> Dict[str, Any]:
         """Create a new session in DRAFT or SCHEDULED state."""
-        if "session_id" not in session_data and "id" not in session_data:
+        if "session_id" not in session_data:
             session_data["session_id"] = str(uuid.uuid4())
         if "created_at" not in session_data:
             session_data["created_at"] = datetime.now(timezone.utc).isoformat()
@@ -102,15 +94,6 @@ class ChronosDomainRepository:
             .execute()
         )
         if not res.data:
-            # Fallback by id
-            res = (
-                self.db.table("sessions")
-                .update(update_data)
-                .eq("id", session_id)
-                .eq("tenant_id", tenant_id)
-                .execute()
-            )
-        if not res.data:
             raise ValueError(f"Session '{session_id}' not found in tenant '{tenant_id}'")
         return res.data[0]
 
@@ -130,16 +113,19 @@ class ChronosDomainRepository:
             .execute()
         )
         if not res.data:
-            res = (
-                self.db.table("sessions")
-                .update(update_data)
-                .eq("id", session_id)
-                .eq("tenant_id", tenant_id)
-                .execute()
-            )
-        if not res.data:
             raise ValueError(f"Session '{session_id}' not found in tenant '{tenant_id}'")
         return res.data[0]
+
+    def expire_session(self, session_id: str, tenant_id: str) -> bool:
+        """Mark a purged session EXPIRED so retention cleanup is idempotent."""
+        res = (
+            self.db.table("sessions")
+            .update({"status": "EXPIRED"})
+            .eq("session_id", session_id)
+            .eq("tenant_id", tenant_id)
+            .execute()
+        )
+        return bool(getattr(res, "data", None))
 
     def admit_participant(
         self,
@@ -177,6 +163,21 @@ class ChronosDomainRepository:
         except Exception:
             return None
 
+    def list_session_participants(
+        self, session_id: str
+    ) -> List[Dict[str, Any]]:
+        """List the admitted roster for a session."""
+        try:
+            res = (
+                self.db.table("session_participants")
+                .select("*")
+                .eq("session_id", session_id)
+                .execute()
+            )
+            return res.data or []
+        except Exception:
+            return []
+
     def list_teacher_sessions(
         self, teacher_id: str, tenant_id: Optional[str] = None
     ) -> List[Dict[str, Any]]:
@@ -207,7 +208,6 @@ class ChronosDomainRepository:
             event_envelope = dict(event_envelope)
 
         event_id = event_envelope.get("event_id") or str(uuid.uuid4())
-        session_id = event_envelope.get("session_id")
         event_envelope["event_id"] = event_id
 
         # 1. Idempotency check: return existing record if already processed
@@ -216,20 +216,10 @@ class ChronosDomainRepository:
             logger.info(f"Duplicate event {event_id} returned idempotently.")
             return existing
 
-        # 2. Server sequence allocation (strictly authoritative, monotonically increasing per session)
-        with self._lock:
-            if session_id not in self._session_sequences:
-                max_seq = 0
-                try:
-                    events = self.get_session_events(session_id)
-                    if events:
-                        max_seq = max((e.get("server_sequence") or 0) for e in events)
-                except Exception:
-                    max_seq = 0
-                self._session_sequences[session_id] = max_seq
-            curr_seq = self._session_sequences[session_id] + 1
-            self._session_sequences[session_id] = curr_seq
-            event_envelope["server_sequence"] = curr_seq
+        # 2. server_sequence is assigned by the BIGSERIAL column. Never send it
+        # from application code: a per-process cache duplicates sequences as soon
+        # as there is more than one worker.
+        event_envelope.pop("server_sequence", None)
 
         if "received_at" not in event_envelope or not event_envelope["received_at"]:
             event_envelope["received_at"] = datetime.now(timezone.utc).isoformat()
@@ -238,30 +228,29 @@ class ChronosDomainRepository:
         sanitized_payload = redact_payload(event_envelope.get("payload", {}))
         event_envelope["payload"] = sanitized_payload
 
-        # 4. Insert into session_events / events table (Fail-Closed)
-        res = None
-        db_err = None
+        # 4. Insert into the single durable event table (fail closed).
         try:
             res = self.db.table("session_events").insert(event_envelope).execute()
-        except Exception as e1:
-            try:
-                res = self.db.table("events").insert(event_envelope).execute()
-            except Exception as e2:
-                db_err = e2
-                logger.error(f"Failed to persist event {event_id} to DB: {e2}")
-
-        if db_err is not None or not res or not hasattr(res, "data") or not res.data:
-            if db_err is not None:
-                raise RuntimeError(f"Durable event persistence failed for event '{event_id}': {db_err}")
-            persisted = event_envelope
-        else:
-            persisted = res.data[0]
-
-        # 5. Apply event to incremental projections
-        try:
-            self._apply_event_to_projections(persisted)
         except Exception as e:
-            logger.warning(f"Projection update skipped: {e}")
+            logger.error(f"Failed to persist event {event_id} to DB: {e}")
+            raise RuntimeError(
+                f"Durable event persistence failed for event '{event_id}': {e}"
+            )
+
+        if not res or not getattr(res, "data", None):
+            raise RuntimeError(
+                f"Durable event persistence failed for event '{event_id}': "
+                "database returned no persisted row"
+            )
+        persisted = res.data[0]
+
+        # 5. Apply event to incremental projections. Observation samples only
+        # feed the live window buffer; they do not mutate participant projections.
+        if persisted.get("event_type") != "OBSERVATION_SAMPLE":
+            try:
+                self._apply_event_to_projections(persisted)
+            except Exception as e:
+                logger.warning(f"Projection update skipped: {e}")
 
         return persisted
 
@@ -269,65 +258,57 @@ class ChronosDomainRepository:
         """Retrieve single event by unique event_id for deduplication check."""
         try:
             res = self.db.table("session_events").select("*").eq("event_id", event_id).execute()
-            if res.data:
-                return res.data[0]
-        except Exception:
-            pass
-
-        try:
-            res = self.db.table("events").select("*").eq("event_id", event_id).execute()
-            if res.data:
-                return res.data[0]
+            return res.data[0] if res.data else None
         except Exception as e:
             logger.warning(f"Error fetching event {event_id}: {e}")
-        return None
+            return None
 
     def get_session_events(
         self,
         session_id: str,
         from_sequence: Optional[int] = None,
-        limit: int = 50000,
+        limit: Optional[int] = None,
         is_demo: Optional[bool] = None,
     ) -> List[Dict[str, Any]]:
-        """Query ordered event stream for a session from a given sequence number."""
+        """Query the ordered event stream, walking keyset pages until the end."""
+        events: List[Dict[str, Any]] = []
+        cursor = from_sequence
         try:
-            table_name = "session_events"
-            query = (
-                self.db.table(table_name)
-                .select("*")
-                .eq("session_id", session_id)
-                .order("server_sequence", desc=False)
-                .limit(limit)
-            )
-            if from_sequence is not None:
-                query = query.gte("server_sequence", from_sequence)
-            if is_demo is not None:
-                query = query.eq("is_demo", is_demo)
+            while True:
+                page_size = (
+                    EVENT_PAGE_SIZE
+                    if limit is None
+                    else min(EVENT_PAGE_SIZE, limit - len(events))
+                )
+                if page_size <= 0:
+                    break
 
-            res = query.execute()
-            if res.data:
-                return res.data
-        except Exception:
-            pass
+                query = (
+                    self.db.table("session_events")
+                    .select("*")
+                    .eq("session_id", session_id)
+                    .order("server_sequence", desc=False)
+                    .limit(page_size)
+                )
+                if cursor is not None:
+                    query = query.gte("server_sequence", cursor)
+                if is_demo is not None:
+                    query = query.eq("is_demo", is_demo)
 
-        try:
-            # Fallback to events table
-            query2 = (
-                self.db.table("events")
-                .select("*")
-                .eq("session_id", session_id)
-                .order("server_sequence", desc=False)
-                .limit(limit)
-            )
-            if from_sequence is not None:
-                query2 = query2.gte("server_sequence", from_sequence)
-            if is_demo is not None:
-                query2 = query2.eq("is_demo", is_demo)
-            res2 = query2.execute()
-            return res2.data or []
+                page = query.execute().data or []
+                events.extend(page)
+                if len(page) < page_size:
+                    break
+                if limit is not None and len(events) >= limit:
+                    break
+
+                last_sequence = page[-1].get("server_sequence")
+                if last_sequence is None:
+                    break
+                cursor = last_sequence + 1
         except Exception as e:
             logger.error(f"Error querying events for session {session_id}: {e}")
-            return []
+        return events
 
     def get_participant_events(
         self,
@@ -335,42 +316,48 @@ class ChronosDomainRepository:
         participant_id: str,
         event_types: Optional[List[str]] = None,
         from_sequence: Optional[int] = None,
+        limit: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
-        """Query participant-filtered event stream in sequence order."""
+        """Query participant-filtered event stream, walking keyset pages."""
+        events: List[Dict[str, Any]] = []
+        cursor = from_sequence
         try:
-            table_name = "session_events"
-            query = (
-                self.db.table(table_name)
-                .select("*")
-                .eq("session_id", session_id)
-                .eq("participant_id", participant_id)
-                .order("server_sequence", desc=False)
-            )
-            if event_types:
-                query = query.in_("event_type", event_types)
-            if from_sequence is not None:
-                query = query.gte("server_sequence", from_sequence)
+            while True:
+                page_size = (
+                    EVENT_PAGE_SIZE
+                    if limit is None
+                    else min(EVENT_PAGE_SIZE, limit - len(events))
+                )
+                if page_size <= 0:
+                    break
 
-            res = query.execute()
-            if res.data:
-                return res.data
+                query = (
+                    self.db.table("session_events")
+                    .select("*")
+                    .eq("session_id", session_id)
+                    .eq("participant_id", participant_id)
+                    .order("server_sequence", desc=False)
+                    .limit(page_size)
+                )
+                if event_types:
+                    query = query.in_("event_type", event_types)
+                if cursor is not None:
+                    query = query.gte("server_sequence", cursor)
 
-            query2 = (
-                self.db.table("events")
-                .select("*")
-                .eq("session_id", session_id)
-                .eq("participant_id", participant_id)
-                .order("server_sequence", desc=False)
-            )
-            if event_types:
-                query2 = query2.in_("event_type", event_types)
-            if from_sequence is not None:
-                query2 = query2.gte("server_sequence", from_sequence)
-            res2 = query2.execute()
-            return res2.data or []
+                page = query.execute().data or []
+                events.extend(page)
+                if len(page) < page_size:
+                    break
+                if limit is not None and len(events) >= limit:
+                    break
+
+                last_sequence = page[-1].get("server_sequence")
+                if last_sequence is None:
+                    break
+                cursor = last_sequence + 1
         except Exception as e:
             logger.error(f"Error querying events for participant {participant_id}: {e}")
-            return []
+        return events
 
     # -----------------------------------------------------------------------
     # W2 Projections Data Access
@@ -429,27 +416,6 @@ class ChronosDomainRepository:
             if participant_id:
                 query = query.eq("participant_id", participant_id)
             res = query.order("window_start", desc=False).execute()
-            return res.data or []
-        except Exception:
-            return []
-
-    def upsert_session_case(self, case_data: Dict[str, Any]) -> Dict[str, Any]:
-        """Upsert a grouped triage case."""
-        if "case_id" not in case_data:
-            case_data["case_id"] = str(uuid.uuid4())
-        case_data["last_updated_at"] = datetime.now(timezone.utc).isoformat()
-        res = self.db.table("session_cases").upsert(case_data).execute()
-        return res.data[0] if res.data else case_data
-
-    def list_session_cases(
-        self, session_id: str, status: Optional[str] = None
-    ) -> List[Dict[str, Any]]:
-        """List active or filtered cases for teacher action queue."""
-        try:
-            query = self.db.table("session_cases").select("*").eq("session_id", session_id)
-            if status:
-                query = query.eq("status", status)
-            res = query.order("priority", desc=True).execute()
             return res.data or []
         except Exception:
             return []
@@ -556,16 +522,32 @@ class ChronosDomainRepository:
         return res.data[0] if res.data else summary_data
 
     def upsert_report_read_model(self, report_data: Dict[str, Any]) -> Dict[str, Any]:
-        """Materialize comprehensive post-session timeline report."""
-        report_data["generated_at"] = datetime.now(timezone.utc).isoformat()
-        res = self.db.table("report_read_models").upsert(report_data).execute()
-        return res.data[0] if res.data else report_data
+        """Materialize the report JSON in the simple report_read_models shape."""
+        report_data = dict(report_data)
+        report_data["generated_at"] = (
+            report_data.get("generated_at") or datetime.now(timezone.utc).isoformat()
+        )
+        row = {
+            "session_id": report_data.get("session_id"),
+            "tenant_id": report_data.get("tenant_id") or "ten-unknown",
+            "report": report_data,
+            "generated_at": report_data["generated_at"],
+        }
+        res = self.db.table("report_read_models").upsert(row).execute()
+        return res.data[0]["report"] if res and res.data else report_data
 
     def get_report_read_model(self, session_id: str) -> Optional[Dict[str, Any]]:
-        """Fetch materialized report read model."""
+        """Fetch the materialized report payload."""
         try:
-            res = self.db.table("report_read_models").select("*").eq("session_id", session_id).execute()
-            return res.data[0] if res.data else None
+            res = (
+                self.db.table("report_read_models")
+                .select("*")
+                .eq("session_id", session_id)
+                .execute()
+            )
+            if not res.data:
+                return None
+            return res.data[0].get("report")
         except Exception:
             return None
 
@@ -661,6 +643,7 @@ class ChronosDomainRepository:
                         "version": payload.get("version", 1),
                         "status": payload.get("status", "SUBMITTED"),
                         "artifact_type": payload.get("artifact_type", "pdf_upload"),
+                        "typed_content": payload.get("typed_content"),
                         "content_hash": payload.get("content_hash"),
                         "byte_size": payload.get("byte_size") or payload.get("size_bytes", 0),
                         "storage_path": payload.get("storage_path"),
@@ -675,7 +658,7 @@ class ChronosDomainRepository:
         Reconstruct all participant projections, cases, and summaries by deterministic
         replay of the session's event stream from server_sequence = 1.
         """
-        events = self.get_session_events(session_id=session_id, limit=50000)
+        events = self.get_session_events(session_id=session_id)
         logger.info(f"Rebuilding projections for session {session_id} from {len(events)} events.")
 
         session_record = self.get_session(session_id)
@@ -694,16 +677,14 @@ class ChronosDomainRepository:
             self.upsert_participant_projection(proj)
             rebuilt_projections[pid] = proj
 
-        # Rebuild cases
+        # Cases are computed from events on demand; there is no case table.
         rebuilt_cases = ProjectionEngine.build_session_cases(events, session_id)
-        for c in rebuilt_cases:
-            self.upsert_session_case(c)
 
         # Rebuild session summary
         summary = ProjectionEngine.build_session_summary(events, session_id, tenant_id)
         self.upsert_session_summary(summary)
 
-        # Rebuild comprehensive report read model
+        # Rebuild comprehensive report read model with the admitted roster
         resources = self.get_session_resources(session_id)
         submissions = self.get_session_submissions(session_id)
         report_read_model = ProjectionEngine.build_report_read_model(
@@ -711,6 +692,7 @@ class ChronosDomainRepository:
             events=events,
             resources=resources,
             submissions=submissions,
+            participants=self.list_session_participants(session_id),
         )
         self.upsert_report_read_model(report_read_model)
 
@@ -734,6 +716,7 @@ class ChronosDomainRepository:
             audit_data["audit_id"] = str(uuid.uuid4())
         if "created_at" not in audit_data:
             audit_data["created_at"] = datetime.now(timezone.utc).isoformat()
+        audit_data.setdefault("actor_role", "system")
         try:
             res = self.db.table("audit_logs").insert(audit_data).execute()
             return res.data[0] if res.data else audit_data
@@ -761,13 +744,40 @@ class ChronosDomainRepository:
             return []
 
     def record_consent(self, consent_data: Dict[str, Any]) -> Dict[str, Any]:
-        """Upsert a granular consent choice."""
+        """Upsert a granular consent choice, preserving the stable consent_id.
+
+        Supabase upsert conflicts on the primary key, so a fresh consent_id would
+        insert a duplicate and violate the composite unique constraint. Re-granting
+        the same scope in the same session must update the existing row.
+        """
+        now_iso = consent_data.get("granted_at") or datetime.now(timezone.utc).isoformat()
+        consent_data["granted_at"] = now_iso
+        consent_data["created_at"] = consent_data.get("created_at") or now_iso
         if "consent_id" not in consent_data:
             consent_data["consent_id"] = str(uuid.uuid4())
-        if "granted_at" not in consent_data:
-            consent_data["granted_at"] = datetime.now(timezone.utc).isoformat()
-        if "created_at" not in consent_data:
-            consent_data["created_at"] = consent_data["granted_at"]
+
+        existing = None
+        try:
+            query = (
+                self.db.table("consent_records")
+                .select("*")
+                .eq("tenant_id", consent_data["tenant_id"])
+                .eq("subject_id", consent_data["subject_id"])
+                .eq("scope", consent_data["scope"])
+            )
+            if consent_data.get("session_id") is None:
+                query = query.is_("session_id", "null")
+            else:
+                query = query.eq("session_id", consent_data["session_id"])
+            res = query.execute()
+            existing = res.data[0] if res.data else None
+        except Exception as e:
+            logger.warning(f"Error looking up existing consent: {e}")
+
+        if existing:
+            consent_data["consent_id"] = existing.get("consent_id") or consent_data["consent_id"]
+            consent_data["created_at"] = existing.get("created_at", consent_data["created_at"])
+
         try:
             res = self.db.table("consent_records").upsert(consent_data).execute()
             persisted = res.data[0] if res.data else consent_data
@@ -983,16 +993,7 @@ class ChronosDomainRepository:
     ) -> bool:
         """Evaluate if data for a session or subject is protected by an active hold."""
         try:
-            now_iso = datetime.now(timezone.utc).isoformat()
-            query = (
-                self.db.table("legal_holds")
-                .select("*")
-                .eq("tenant_id", tenant_id)
-                .eq("status", "ACTIVE")
-                .gt("expiry_or_review_date", now_iso)
-            )
-            res = query.execute()
-            holds = res.data or []
+            holds = self._list_active_holds(tenant_id)
             for h in holds:
                 h_session = h.get("session_id")
                 h_subject = h.get("subject_id")
@@ -1010,12 +1011,72 @@ class ChronosDomainRepository:
             logger.error(f"Error checking legal hold: {e}")
             return True  # Fail-closed: protect records if hold check errors
 
+    def _list_active_holds(self, tenant_id: str) -> List[Dict[str, Any]]:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        res = (
+            self.db.table("legal_holds")
+            .select("*")
+            .eq("tenant_id", tenant_id)
+            .eq("status", "ACTIVE")
+            .gt("expiry_or_review_date", now_iso)
+            .execute()
+        )
+        return res.data or []
+
+    def is_session_held(self, tenant_id: str, session_id: str) -> bool:
+        """Any active hold covering this session blocks the whole deletion."""
+        try:
+            for hold in self._list_active_holds(tenant_id):
+                if hold.get("session_id") in (None, session_id):
+                    return True
+            return False
+        except Exception as e:
+            logger.error(f"Error checking session legal hold: {e}")
+            return True
+
+    def is_subject_held(self, tenant_id: str, subject_id: str) -> bool:
+        """A tenant-wide hold covering this subject blocks global erasure."""
+        try:
+            for hold in self._list_active_holds(tenant_id):
+                if hold.get("session_id") is not None:
+                    continue
+                if hold.get("subject_id") in (None, subject_id):
+                    return True
+            return False
+        except Exception as e:
+            logger.error(f"Error checking subject legal hold: {e}")
+            return True
+
+    def is_participant_session_held(
+        self, tenant_id: str, subject_id: str, session_id: str
+    ) -> bool:
+        """Any active hold covering this participant/session combination."""
+        try:
+            for hold in self._list_active_holds(tenant_id):
+                h_session = hold.get("session_id")
+                h_subject = hold.get("subject_id")
+                if h_session not in (None, session_id):
+                    continue
+                if h_subject not in (None, subject_id):
+                    continue
+                return True
+            return False
+        except Exception as e:
+            logger.error(f"Error checking participant legal hold: {e}")
+            return True
+
     def record_deletion_tombstone(self, tombstone_data: Dict[str, Any]) -> Dict[str, Any]:
         """Record minimal privacy-safe deletion audit tombstone."""
         if "tombstone_id" not in tombstone_data:
             tombstone_data["tombstone_id"] = str(uuid.uuid4())
         if "deleted_at" not in tombstone_data:
             tombstone_data["deleted_at"] = datetime.now(timezone.utc).isoformat()
+        tombstone_data.setdefault("request_id", str(uuid.uuid4()))
+        tombstone_data.setdefault("subject_id_hash", "")
+        tombstone_data.setdefault("data_classes_deleted", [])
+        tombstone_data.setdefault("records_deleted_count", 0)
+        tombstone_data.setdefault("bytes_deleted_count", 0)
+        tombstone_data.setdefault("initiated_by", "system")
         try:
             res = self.db.table("deletion_audit_tombstones").insert(tombstone_data).execute()
             persisted = res.data[0] if res.data else tombstone_data
@@ -1060,6 +1121,9 @@ class ChronosDomainRepository:
             req_data["requested_at"] = datetime.now(timezone.utc).isoformat()
         if "status" not in req_data:
             req_data["status"] = "REQUESTED"
+        req_data.setdefault("request_type", "DSR_ERASURE")
+        req_data.setdefault("data_classes", ["ALL"])
+        req_data.setdefault("requested_by", "system")
         try:
             res = self.db.table("deletion_requests").insert(req_data).execute()
             return res.data[0] if res.data else req_data
@@ -1122,29 +1186,26 @@ class ChronosDomainRepository:
         return purged_count
 
     def purge_session_records(self, session_id: str, tenant_id: str) -> int:
-        """Purge database records associated with a session across all projection tables."""
+        """Purge database records for a session. Count only rows actually returned."""
         purged_count = 0
         tables = [
             "finalized_windows",
-            "session_cases",
             "resource_projections",
             "answer_projections",
             "report_read_models",
             "session_summaries",
+            "session_analytics",
             "participant_projections",
             "session_participants",
             "session_events",
-            "events",
         ]
         for tbl in tables:
             try:
                 res = self.db.table(tbl).delete().eq("session_id", session_id).execute()
-                if res and hasattr(res, "data") and res.data:
-                    purged_count += len(res.data)
-                else:
-                    purged_count += 1
             except Exception as e:
-                logger.debug(f"Purge note for table {tbl}: {e}")
+                logger.error(f"Purge failed for table {tbl}: {e}")
+                raise RuntimeError(f"Failed to purge {tbl} for session {session_id}: {e}")
+            purged_count += len(getattr(res, "data", None) or [])
         return purged_count
 
     def purge_participant_records(self, session_id: str, participant_id: str, tenant_id: str) -> int:
@@ -1156,7 +1217,6 @@ class ChronosDomainRepository:
             ("participant_projections", "participant_id"),
             ("session_participants", "user_id"),
             ("session_events", "participant_id"),
-            ("events", "participant_id"),
         ]
         for tbl, col in tables_with_part:
             try:
@@ -1167,13 +1227,64 @@ class ChronosDomainRepository:
                     .eq(col, participant_id)
                     .execute()
                 )
-                if res and hasattr(res, "data") and res.data:
-                    purged_count += len(res.data)
-                else:
-                    purged_count += 1
             except Exception as e:
-                logger.debug(f"Purge note for table {tbl}: {e}")
+                logger.error(f"Participant purge failed for table {tbl}: {e}")
+                raise RuntimeError(
+                    f"Failed to purge {tbl} for participant {participant_id}: {e}"
+                )
+            purged_count += len(getattr(res, "data", None) or [])
         return purged_count
+
+    def invalidate_session_aggregates(self, session_id: str) -> int:
+        """Drop derived report/summary rows so they rebuild without the erased subject."""
+        removed = 0
+        for tbl in ("report_read_models", "session_summaries"):
+            res = self.db.table(tbl).delete().eq("session_id", session_id).execute()
+            removed += len(getattr(res, "data", None) or [])
+        return removed
+
+    def scrub_participant_from_session_analytics(
+        self, session_id: str, participant_id: str
+    ) -> int:
+        """Remove a participant from legacy analytics snapshots without touching others."""
+        res = (
+            self.db.table("session_analytics")
+            .select("*")
+            .eq("session_id", session_id)
+            .execute()
+        )
+        updated = 0
+        for row in getattr(res, "data", None) or []:
+            timeline = row.get("metrics_timeline") or []
+            changed = False
+            for snapshot in timeline:
+                students = snapshot.get("students") if isinstance(snapshot, dict) else None
+                if isinstance(students, dict) and participant_id in students:
+                    students.pop(participant_id)
+                    changed = True
+
+            at_risk = row.get("at_risk_students") or []
+            kept = [
+                entry
+                for entry in at_risk
+                if not (
+                    entry.get("userId") == participant_id
+                    or entry.get("user_id") == participant_id
+                    or entry.get("participant_id") == participant_id
+                )
+            ]
+            if len(kept) != len(at_risk):
+                changed = True
+
+            if changed:
+                self.db.table("session_analytics").update(
+                    {
+                        "metrics_timeline": timeline,
+                        "at_risk_students": kept,
+                    }
+                ).eq("session_id", session_id).execute()
+                updated += 1
+        return updated
 
     def purge_telemetry_older_than(self, max_age_days: int = 30) -> int:
         """Purge raw observation sample events older than max_age_days."""
@@ -1185,12 +1296,6 @@ class ChronosDomainRepository:
                 purged += len(res.data)
         except Exception as e:
             logger.debug(f"Telemetry purge note for session_events: {e}")
-        try:
-            res2 = self.db.table("events").delete().eq("event_type", "OBSERVATION_SAMPLE").lt("occurred_at", cutoff).execute()
-            if res2 and hasattr(res2, "data") and res2.data:
-                purged += len(res2.data)
-        except Exception as e:
-            logger.debug(f"Telemetry purge note for events: {e}")
         return purged
 
     def purge_audit_logs_older_than(self, max_age_days: int = 180) -> int:

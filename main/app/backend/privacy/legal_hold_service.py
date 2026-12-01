@@ -106,3 +106,17 @@ class LegalHoldService:
     ) -> bool:
         """Check if target record is protected by an active hold."""
         return self.repo.is_record_held(tenant_id, session_id, subject_id, data_class)
+
+    def is_session_held(self, tenant_id: str, session_id: str) -> bool:
+        """Any active hold covering the session blocks all-or-nothing deletion."""
+        return self.repo.is_session_held(tenant_id, session_id)
+
+    def is_subject_held(self, tenant_id: str, subject_id: str) -> bool:
+        return self.repo.is_subject_held(tenant_id, subject_id)
+
+    def is_participant_session_held(
+        self, tenant_id: str, subject_id: str, session_id: str
+    ) -> bool:
+        return self.repo.is_participant_session_held(
+            tenant_id, subject_id, session_id
+        )

@@ -7,6 +7,7 @@ const signInWithPassword = vi.fn();
 const signUp = vi.fn();
 const signOut = vi.fn();
 const getUser = vi.fn();
+const refreshSession = vi.fn();
 
 vi.mock("../supabase-client", () => ({
   supabase: {
@@ -15,6 +16,7 @@ vi.mock("../supabase-client", () => ({
       signUp: (...a) => signUp(...a),
       signOut: (...a) => signOut(...a),
       getUser: (...a) => getUser(...a),
+      refreshSession: (...a) => refreshSession(...a),
     },
   },
 }));
@@ -126,6 +128,39 @@ describe("home page", () => {
   });
 });
 
+describe("auth guard", () => {
+  it("stores an invite session before redirecting to sign-in", async () => {
+    getUser.mockResolvedValue({ data: { user: null }, error: null });
+
+    renderAt(
+      "/student?sessionId=ses-invite",
+      <AuthGuard>
+        <div>protected</div>
+      </AuthGuard>,
+    );
+
+    await waitFor(() =>
+      expect(screen.getByTestId("location")).toHaveTextContent("/signin"),
+    );
+    expect(sessionStorage.getItem("chronos_pending_session")).toBe("ses-invite");
+  });
+
+  it("keeps a stored invite when an authenticated guard re-checks", async () => {
+    sessionStorage.setItem("chronos_pending_session", "ses-invite");
+    sessionStorage.setItem("chronos_user", JSON.stringify({ id: "u1" }));
+
+    renderAt(
+      "/student?sessionId=ses-invite",
+      <AuthGuard>
+        <div>protected</div>
+      </AuthGuard>,
+    );
+
+    expect(await screen.findByText("protected")).toBeInTheDocument();
+    expect(sessionStorage.getItem("chronos_pending_session")).toBe("ses-invite");
+  });
+});
+
 describe("sign-in page", () => {
   it("toggles password visibility and signs in", async () => {
     const user = userEvent.setup();
@@ -210,12 +245,74 @@ describe("sign-up page", () => {
 describe("choose role page", () => {
   it("stores the chosen role and navigates to readiness", async () => {
     sessionStorage.setItem("chronos_user", JSON.stringify({ id: "u1", email: "a@b.c" }));
+    sessionStorage.setItem("chronos_token", "tok");
+    globalThis.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ status: "success" }),
+    });
+    refreshSession.mockResolvedValue({
+      data: {
+        session: {
+          access_token: "new-token",
+          user: { id: "u1", email: "a@b.c", app_metadata: { role: "teacher" } },
+        },
+      },
+      error: null,
+    });
     const user = userEvent.setup();
     renderAt("/choose-role", <ChooseRolePage />);
     expect(screen.getByRole("heading", { name: /How will you use/i })).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: /Continue as teacher/i }));
+    await waitFor(() =>
+      expect(screen.getByTestId("location")).toHaveTextContent("/readiness"),
+    );
+    expect(globalThis.fetch).toHaveBeenCalledWith(
+      "http://localhost:8000/auth/role",
+      expect.objectContaining({
+        method: "POST",
+        headers: expect.objectContaining({ Authorization: "Bearer tok" }),
+        body: JSON.stringify({ role: "teacher" }),
+      }),
+    );
+    expect(refreshSession).toHaveBeenCalled();
     expect(sessionStorage.getItem("chronos_role")).toBe("teacher");
-    expect(screen.getByTestId("location")).toHaveTextContent("/readiness");
+    expect(sessionStorage.getItem("chronos_token")).toBe("new-token");
+    expect(JSON.parse(sessionStorage.getItem("chronos_user")).token).toBe("new-token");
+  });
+
+  it("stays on the page when the role saves but the session refresh has no token", async () => {
+    sessionStorage.setItem("chronos_user", JSON.stringify({ id: "u1", email: "a@b.c" }));
+    sessionStorage.setItem("chronos_token", "old-token");
+    globalThis.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ status: "success" }),
+    });
+    refreshSession.mockResolvedValue({ data: { session: null }, error: null });
+    const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const user = userEvent.setup();
+    renderAt("/choose-role", <ChooseRolePage />);
+    await user.click(screen.getByRole("button", { name: /Continue as teacher/i }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(/could not save your role/i);
+    expect(screen.getByTestId("location")).toHaveTextContent("/choose-role");
+    expect(sessionStorage.getItem("chronos_role")).toBeNull();
+    expect(sessionStorage.getItem("chronos_token")).toBe("old-token");
+    expect(JSON.parse(sessionStorage.getItem("chronos_user")).token).toBeUndefined();
+    consoleSpy.mockRestore();
+  });
+
+  it("shows an error and stays on the page when the role update fails", async () => {
+    sessionStorage.setItem("chronos_user", JSON.stringify({ id: "u1", email: "a@b.c" }));
+    sessionStorage.setItem("chronos_token", "tok");
+    globalThis.fetch = vi.fn().mockResolvedValue({ ok: false, status: 500 });
+    const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const user = userEvent.setup();
+    renderAt("/choose-role", <ChooseRolePage />);
+    await user.click(screen.getByRole("button", { name: /Continue as teacher/i }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/could not save your role/i);
+    expect(screen.getByTestId("location")).toHaveTextContent("/choose-role");
+    expect(sessionStorage.getItem("chronos_role")).toBeNull();
+    consoleSpy.mockRestore();
   });
 
   it("survives malformed session storage", () => {

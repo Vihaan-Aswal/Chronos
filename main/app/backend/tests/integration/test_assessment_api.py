@@ -209,8 +209,8 @@ class TestAssessmentAPIIntegration:
         assert access_data["expires_in_seconds"] == 900
         assert "/api/v1/storage/download" in download_url
 
-        # Download artifact from storage endpoint
-        dl_resp = client.get(download_url)
+        # Download artifact from storage endpoint (downloads now require auth)
+        dl_resp = client.get(download_url, headers=student_headers)
         assert dl_resp.status_code == 200, dl_resp.text
         assert dl_resp.content == PDF_MAGIC
         assert "application/pdf" in dl_resp.headers.get("content-type", "")
@@ -328,7 +328,7 @@ class TestAssessmentAPIIntegration:
         assert teacher_dl_url is not None
 
         # Teacher downloads the file
-        teacher_dl_file = client.get(teacher_dl_url)
+        teacher_dl_file = client.get(teacher_dl_url, headers=teacher_headers)
         assert teacher_dl_file.status_code == 200
         assert teacher_dl_file.content == PDF_MAGIC
 
@@ -492,7 +492,7 @@ class TestAssessmentAPIIntegration:
         assert access.status_code == 200
         dl_url = access.json()["access_url"]
 
-        dl = client.get(dl_url)
+        dl = client.get(dl_url, headers=student_headers)
         assert dl.status_code == 200
         assert dl.content == JPEG_MAGIC
         assert "image/jpeg" in dl.headers.get("content-type", "")

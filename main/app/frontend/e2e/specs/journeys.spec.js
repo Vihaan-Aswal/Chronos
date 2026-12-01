@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { FAKE_USER, mockBackend, mockStudentSocket, mockTeacherSocket, seedSession } from "../helpers.js";
+import { FAKE_USER, mockBackend, mockStudentSocket, mockTeacherSocket, mockWebSocketTicket, seedSession } from "../helpers.js";
 
 function collectPageErrors(page) {
   const errors = [];
@@ -115,6 +115,7 @@ test.describe("student journey", () => {
 
   test("a lost socket surfaces the reconnect banner", async ({ page }) => {
     await seedSession(page, { role: "student" });
+    await mockWebSocketTicket(page);
     await page.routeWebSocket(/\/ws\/engagement\//, (ws) => {
       ws.close();
     });

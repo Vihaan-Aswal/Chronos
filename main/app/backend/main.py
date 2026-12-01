@@ -5,9 +5,10 @@ Workstream W1: Secure Platform Foundation (Authentication, Tenancy, and Secure S
 import os
 import json
 import math
+import posixpath
+import re
 import time
 import uuid
-import random
 from datetime import datetime, timedelta, timezone
 from typing import List, Optional, Dict, Any
 
@@ -29,13 +30,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from dotenv import load_dotenv
 from supabase import create_client, Client
 
-from chronos_logging import get_logger, redact_payload
+from chronos_logging import get_logger
 from websocket_manager import manager
-from auth.context import AuthContext, UserRole, SessionParticipantRole
+from auth.context import AuthContext, UserRole
 from auth.dependencies import (
     get_auth_context,
-    get_optional_auth_context,
-    require_role,
+    get_jwt_validator,
+    set_jwt_validator,
     require_teacher,
     require_student,
     require_admin,
@@ -43,11 +44,12 @@ from auth.dependencies import (
 from auth.jwt_validator import JWTValidator
 from auth.meeting_token import MeetingTokenService
 from auth.ws_ticket import ws_ticket_manager
-from auth.rate_limiter import rate_limit, limiter
+from auth.rate_limiter import rate_limit
 from repository import ChronosDomainRepository
 from models import (
     SessionCreateRequest,
     SessionAdmissionRequest,
+    RoleSelectionRequest,
     WSTicketRequest,
     TokenRequest,
     EmbeddingPayload,
@@ -64,35 +66,28 @@ from models import (
     PolicySnapshot,
     PolicyId,
     SessionStatus,
-    ResourceType,
-    ResourceCreateRequest,
     ExternalLinkCreateRequest,
     ResourceEventRequest,
     ResourceResponse,
     ResourceAccessResponse,
     AnswerDraftRequest,
-    AnswerSubmitRequest,
     AnswerResponse,
     SubmissionListResponse,
     ConsentGrantRequest,
     ConsentWithdrawRequest,
-    ConsentRecordResponse,
     StudentContextRequest,
     BatchTeacherActionRequest,
     LegalHoldCreateRequest,
     LegalHoldReleaseRequest,
-    LegalHoldResponse,
     DeletionRequestCreate,
     RetentionDryRunRequest,
     RetentionExecutionRequest,
 )
-from contracts import EventEnvelope, EventType, ActorRole, EventSource, ConsentCategory, AppealCategory
+from contracts import EventEnvelope, EventType
 from projections.engine import ProjectionEngine
 from reports.engine import ReportEngine
-from reports.schemas import ReportReadModel
 from observation.case_manager import CaseManager
 
-from observation.notification_manager import NotificationPolicyTracker
 from presence import challenge_manager, ActivePresenceResultState
 from storage.storage_service import (
     get_storage_service,
@@ -100,7 +95,6 @@ from storage.storage_service import (
     StorageValidationError,
     StorageNotFoundError,
     StorageIntegrityError,
-    StorageError,
     EXTENSION_TO_MIME,
 )
 from contextlib import asynccontextmanager
@@ -112,9 +106,37 @@ from privacy.retention_service import RetentionService
 from privacy.dsr_service import DSRService
 from auth.hms_verification import HMSComplianceVerifier
 from observation.live_window_manager import live_window_manager
+from time_utils import parse_iso_datetime
 
 load_dotenv()
 logger = get_logger("chronos.backend")
+
+# Per-connection cache for sample hot-path lookups. Session/policy data is safe
+# to cache for longer; consent must expire quickly because withdrawal is a
+# privacy control.
+WS_SESSION_CACHE_TTL_SECONDS = 30.0
+WS_CONSENT_CACHE_TTL_SECONDS = 5.0
+
+
+def _enforce_single_worker() -> None:
+    """Refuse multi-worker startup while WS tickets/presence/rates live in memory."""
+    for env_var in ("WEB_CONCURRENCY", "UVICORN_WORKERS"):
+        raw = os.getenv(env_var)
+        if not raw:
+            continue
+        try:
+            workers = int(raw)
+        except ValueError:
+            continue
+        if workers > 1:
+            raise RuntimeError(
+                f"{env_var}={workers} is unsupported: Chronos keeps WebSocket tickets, "
+                "presence challenges, and rate limits in process memory. Run one worker "
+                "(set WEB_CONCURRENCY=1) or move that state to a shared store."
+            )
+
+
+_enforce_single_worker()
 
 # ---------------------------------------------------------------------------
 # Environment & Provider Setup
@@ -135,6 +157,7 @@ _is_test_env = os.getenv("ENV") == "test" or os.getenv("MOCK_AUTH", "0") == "1"
 
 # Initialize Supabase client
 supabase: Client = create_client(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY)
+set_jwt_validator(JWTValidator(supabase_client=supabase))
 repository = ChronosDomainRepository(supabase)
 meeting_service = MeetingTokenService(db_client=supabase)
 storage_service = get_storage_service(supabase_client=supabase)
@@ -307,6 +330,86 @@ def _verify_session_participant(session: Dict[str, Any], auth: AuthContext):
             )
 
 
+def _authorize_storage_download(path: str, auth: AuthContext) -> None:
+    """Require authentication and session/resource access for stored artifacts."""
+    raw_path = path.replace("\\", "/")
+    if any(part == ".." for part in raw_path.split("/")):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid storage path",
+        )
+
+    clean_path = posixpath.normpath(raw_path.lstrip("/"))
+    if not clean_path.startswith("sessions/"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Storage path is outside the session artifact root",
+        )
+
+    parts = clean_path.split("/")
+    if len(parts) < 3:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid storage path",
+        )
+
+    session_id = parts[1]
+    session = repository.get_session(session_id)
+    if not session:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Session not found"
+        )
+    _verify_session_tenant(session, auth)
+
+    if parts[2] == "resources":
+        resource = next(
+            (
+                r
+                for r in repository.get_session_resources(session_id)
+                if (r.get("storage_path") or "").lstrip("/") == clean_path
+            ),
+            None,
+        )
+        if not resource:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Resource not found"
+            )
+        now = datetime.now(timezone.utc)
+        if resource.get("allowed_from") and now < parse_iso_datetime(
+            resource["allowed_from"]
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Resource is not available yet",
+            )
+        if resource.get("allowed_until") and now > parse_iso_datetime(
+            resource["allowed_until"]
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Resource availability window has expired",
+            )
+
+    if auth.is_admin or auth.is_service_role or session.get("teacher_id") == auth.user_id:
+        return
+
+    participant = repository.get_session_participant(session_id, auth.user_id)
+    if not participant:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Forbidden: User has not been admitted to this session",
+        )
+
+    if parts[2] == "answers" and len(parts) >= 4:
+        match = re.match(r"(?P<participant_id>.+?)_\d+_", parts[3])
+        owner_id = match.group("participant_id") if match else parts[3]
+        if owner_id != auth.user_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Forbidden: Cannot download another participant's submission",
+            )
+
+
 # ---------------------------------------------------------------------------
 # Health / Root
 # ---------------------------------------------------------------------------
@@ -317,6 +420,53 @@ def health_check():
         "status": "healthy",
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "platform": "Chronos Secure Platform Foundation",
+    }
+
+
+@app.post("/auth/role")
+def choose_app_role(
+    payload: RoleSelectionRequest,
+    auth: AuthContext = Depends(get_auth_context),
+):
+    """Persist the user's chosen app role in trusted Supabase app_metadata.
+
+    Admin is never self-selectable. The client refreshes its Supabase session
+    after this call so the next token carries the new app_metadata claims.
+    """
+    if payload.role not in (UserRole.TEACHER.value, UserRole.STUDENT.value):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="role must be 'teacher' or 'student'",
+        )
+
+    app_metadata = dict(auth.claims.get("app_metadata") or {})
+    app_metadata["role"] = payload.role
+    app_metadata["tenant_id"] = auth.tenant_id
+
+    try:
+        supabase.auth.admin.update_user_by_id(
+            auth.user_id, {"app_metadata": app_metadata}
+        )
+    except Exception as e:
+        logger.error(f"Failed to persist role choice for {auth.user_id}: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Failed to persist role selection with Supabase Auth",
+        )
+
+    logger.info(
+        "App role selected",
+        extra={
+            "event_type": "ROLE_SELECTED",
+            "participant_id": auth.user_id,
+            "tenant_id": auth.tenant_id,
+            "outcome": "SUCCESS",
+        },
+    )
+    return {
+        "status": "success",
+        "role": payload.role,
+        "tenant_id": auth.tenant_id,
     }
 
 
@@ -343,7 +493,6 @@ def create_session(
 
     session_data = {
         "session_id": session_id,
-        "id": session_id,
         "tenant_id": tenant_id,
         "teacher_id": auth.user_id,
         "title": payload.title,
@@ -706,6 +855,16 @@ def create_ws_ticket(
         )
     _verify_session_tenant(session, auth)
 
+    if (
+        payload.channel != "teacher"
+        and str(auth.user_id).startswith("usr-sim-")
+        and not bool(session.get("is_demo", False))
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Simulated participants require a demo session",
+        )
+
     if payload.channel == "teacher":
         _verify_session_teacher(session, auth)
     else:
@@ -813,13 +972,21 @@ async def student_ws(
             )
             actor_id = val_ticket.user_id
             tenant_id = val_ticket.tenant_id
+            if str(actor_id).startswith("usr-sim-"):
+                session = repository.get_session(session_id)
+                if not session or not bool(session.get("is_demo", False)):
+                    await websocket.close(
+                        code=4403,
+                        reason="Simulated participants require a demo session",
+                    )
+                    return
         except HTTPException as e:
             close_code = 4404 if e.status_code == 404 else 4403
             await websocket.close(code=close_code, reason=e.detail)
             return
     elif token:
         try:
-            validator = JWTValidator()
+            validator = get_jwt_validator()
             auth = validator.decode_and_validate(token)
             actor_id = auth.user_id
             tenant_id = auth.tenant_id
@@ -829,6 +996,14 @@ async def student_ws(
                 await websocket.close(code=4404, reason="Session not found")
                 return
             _verify_session_tenant(session, auth)
+            if str(auth.user_id).startswith("usr-sim-") and not bool(
+                session.get("is_demo", False)
+            ):
+                await websocket.close(
+                    code=4403,
+                    reason="Simulated participants require a demo session",
+                )
+                return
             _verify_session_participant(session, auth)
         except HTTPException as e:
             close_code = 4404 if e.status_code == 404 else 4403
@@ -843,6 +1018,11 @@ async def student_ws(
         return
 
     await manager.connect_student(session_id, actor_id, websocket)
+
+    sample_session_cache: Optional[Dict[str, Any]] = None
+    sample_session_cache_expires = 0.0
+    sample_consent_declined = False
+    sample_consent_cache_expires = 0.0
 
     try:
         while True:
@@ -863,15 +1043,33 @@ async def student_ws(
 
             # Ingest OBSERVATION_SAMPLE heartbeats into durable event store
             if msg_type in ("OBSERVATION_SAMPLE", "METRICS"):
-                session = repository.get_session(session_id)
-                policy_id = session.get("policy_id", "CLASSROOM") if session else "CLASSROOM"
-                is_demo = bool(session.get("is_demo", False)) if session else False
-                
+                now_monotonic = time.monotonic()
+                if (
+                    sample_session_cache is None
+                    or now_monotonic >= sample_session_cache_expires
+                ):
+                    sample_session_cache = repository.get_session(session_id) or {}
+                    sample_session_cache_expires = (
+                        now_monotonic + WS_SESSION_CACHE_TTL_SECONDS
+                    )
+                session = sample_session_cache
+                policy_id = session.get("policy_id", "CLASSROOM")
+                is_demo = bool(session.get("is_demo", False))
+
                 # Consent enforcement: drop samples if ATTENTION_TELEMETRY was explicitly declined
-                consent_status = repository.get_consent_status(tenant_id, actor_id, "ATTENTION_TELEMETRY", session_id)
-                is_declined = consent_status and consent_status.get("grant_or_decline") == "DECLINE"
-                
-                if policy_id != "NO_ANALYTICS" and not is_declined:
+                if now_monotonic >= sample_consent_cache_expires:
+                    consent_status = repository.get_consent_status(
+                        tenant_id, actor_id, "ATTENTION_TELEMETRY", session_id
+                    )
+                    sample_consent_declined = bool(
+                        consent_status
+                        and consent_status.get("grant_or_decline") == "DECLINE"
+                    )
+                    sample_consent_cache_expires = (
+                        now_monotonic + WS_CONSENT_CACHE_TTL_SECONDS
+                    )
+
+                if policy_id != "NO_ANALYTICS" and not sample_consent_declined:
                     payload_data = msg.get("payload") or msg
                     evt_time = msg.get("occurred_at") or enriched["timestamp"]
                     evt = {
@@ -891,8 +1089,10 @@ async def student_ws(
                     }
                     try:
                         repository.append_event(evt)
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        logger.warning(
+                            f"Failed to persist OBSERVATION_SAMPLE for {actor_id}: {e}"
+                        )
 
                     # Ingest into live window buffer manager for in-flight evaluation loop
                     try:
@@ -914,6 +1114,7 @@ async def student_ws(
             elif msg_type in ("PAGE_HIDDEN", "PAGE_VISIBLE", "WINDOW_BLURRED", "WINDOW_FOCUSED", "FULLSCREEN_ENTERED", "FULLSCREEN_EXITED"):
                 session = repository.get_session(session_id)
                 policy_id = session.get("policy_id", "CLASSROOM") if session else "CLASSROOM"
+                is_demo = bool(session.get("is_demo", False)) if session else False
                 # Consent enforcement: drop visibility events if BROWSER_CONTEXT_TELEMETRY was explicitly declined
                 b_consent = repository.get_consent_status(tenant_id, actor_id, "BROWSER_CONTEXT_TELEMETRY", session_id)
                 is_b_declined = b_consent and b_consent.get("grant_or_decline") == "DECLINE"
@@ -938,12 +1139,15 @@ async def student_ws(
                         "source": "browser",
                         "occurred_at": msg.get("occurred_at") or enriched["timestamp"],
                         "policy_id": policy_id,
+                        "is_demo": is_demo,
                         "payload": payload_data,
                     }
                     try:
                         repository.append_event(evt)
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        logger.warning(
+                            f"Failed to persist {msg_type} for {actor_id}: {e}"
+                        )
                     await manager.broadcast_to_teachers(session_id, enriched)
 
     except WebSocketDisconnect:
@@ -992,7 +1196,7 @@ async def teacher_ws(
             return
     elif token:
         try:
-            validator = JWTValidator()
+            validator = get_jwt_validator()
             auth = validator.decode_and_validate(token)
             if not auth.is_teacher and not auth.is_admin:
                 await websocket.close(code=4403, reason="Role 'teacher' required")
@@ -1108,6 +1312,17 @@ def save_session_analytics(
 ):
     """Save session analytics. Derives teacher_id from authenticated context."""
     try:
+        # Legacy/demo clients save under the literal "default-session" without a
+        # real session row. Real session IDs must be owned by the caller.
+        if payload.session_id != "default-session":
+            session = repository.get_session(payload.session_id)
+            if not session:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND, detail="Session not found"
+                )
+            _verify_session_tenant(session, auth)
+            _verify_session_teacher(session, auth)
+
         metrics_json = [m for m in payload.metrics_timeline]
         confusion_json = [
             h.dict() if hasattr(h, "dict") else h
@@ -1130,16 +1345,38 @@ def save_session_analytics(
             "metrics_timeline": metrics_json,
             "confusion_hotspots": confusion_json,
             "at_risk_students": at_risk_json,
-            "created_at": datetime.now(timezone.utc).isoformat(),
         }
         if payload.tpi is not None:
             data["tpi"] = payload.tpi
 
-        result = supabase.table("session_analytics").insert(data).execute()
+        existing = (
+            supabase.table("session_analytics")
+            .select("id")
+            .eq("session_id", payload.session_id)
+            .eq("tenant_id", auth.tenant_id)
+            .execute()
+        )
+        if existing.data:
+            result = (
+                supabase.table("session_analytics")
+                .update(data)
+                .eq("session_id", payload.session_id)
+                .eq("tenant_id", auth.tenant_id)
+                .execute()
+            )
+        else:
+            data["created_at"] = datetime.now(timezone.utc).isoformat()
+            result = supabase.table("session_analytics").insert(data).execute()
         if result.data:
-            return {"status": "success", "id": result.data[0].get("id")}
+            return {
+                "status": "success",
+                "id": result.data[0].get("id")
+                or (existing.data[0].get("id") if existing.data else None),
+            }
         return {"status": "success"}
 
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Error saving session analytics: {e}")
         raise HTTPException(status_code=500, detail="Error saving analytics")
@@ -1174,17 +1411,33 @@ def get_session_analytics(
 ):
     """Retrieve session analytics. Enforces assigned teacher check."""
     try:
-        session = repository.get_session(session_id)
-        if session:
+        if session_id == "default-session":
+            # Legacy/demo compatibility: no session row exists, so scope by the
+            # caller's own tenant and teacher instead.
+            result = (
+                supabase.table("session_analytics")
+                .select("*")
+                .eq("session_id", session_id)
+                .eq("tenant_id", auth.tenant_id)
+                .eq("teacher_id", auth.user_id)
+                .execute()
+            )
+        else:
+            session = repository.get_session(session_id)
+            if not session:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND, detail="Session not found"
+                )
             _verify_session_tenant(session, auth)
             _verify_session_teacher(session, auth)
 
-        result = (
-            supabase.table("session_analytics")
-            .select("*")
-            .eq("session_id", session_id)
-            .execute()
-        )
+            result = (
+                supabase.table("session_analytics")
+                .select("*")
+                .eq("session_id", session_id)
+                .eq("tenant_id", auth.tenant_id)
+                .execute()
+            )
         if not result.data:
             return {"exists": False}
         return {"exists": True, "analytics": result.data}
@@ -1567,6 +1820,7 @@ async def trigger_liveness(
     payload: LivenessTriggerPayload,
     auth: AuthContext = Depends(require_teacher),
 ):
+    session: Optional[Dict[str, Any]] = None
     if payload.session_id != "default-session":
         session = repository.get_session(payload.session_id)
         if not session:
@@ -1579,27 +1833,85 @@ async def trigger_liveness(
     target_pid = payload.user_id or "all"
     session_id = payload.session_id
     tenant_id = auth.tenant_id
+    policy_id = session.get("policy_id", "CLASSROOM") if session else "CLASSROOM"
 
-    # Create challenge via challenge manager
-    actions = challenge_manager.select_compatible_actions()
-    challenge_id = str(uuid.uuid4())
-    expires_sec = 15
-
-    msg = {
-        "type": "liveness_challenge",
-        "challenge_id": challenge_id,
-        "actions": actions,
-        "action_id": actions[0].lower(),
-        "action_label": actions[0].replace("_", " ").title(),
-        "sequence": actions,
-        "expires_at": (datetime.now(timezone.utc).timestamp() + expires_sec) * 1000,
-        "expires_sec": expires_sec,
-    }
     if payload.user_id:
-        await manager.send_to_student(session_id, payload.user_id, msg)
+        target_participants = [payload.user_id]
     else:
-        await manager.broadcast_to_students(session_id, msg)
+        roster = repository.list_session_participants(session_id)
+        target_participants = [
+            p["user_id"] for p in roster if p.get("role", "student") == "student"
+        ]
+        if not target_participants:
+            # Legacy/default sessions may not have a roster row; target whoever
+            # is actually connected so the challenge is still answerable.
+            connected = manager.connections.get(session_id, {}).get("students", {})
+            target_participants = list(connected.keys())
+        if not target_participants:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="No admitted students are available for a liveness check",
+            )
 
+    created: List[Dict[str, Any]] = []
+    for participant_id in target_participants:
+        try:
+            challenge = challenge_manager.create_challenge(
+                tenant_id=tenant_id,
+                session_id=session_id,
+                participant_id=participant_id,
+                trigger="teacher_request",
+                policy_id=policy_id,
+                is_teacher_initiated=True,
+            )
+        except PermissionError:
+            continue
+        except ValueError as e:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+
+        challenge_data = challenge.to_dict()
+        created.append(challenge_data)
+
+        evt = {
+            "event_id": str(uuid.uuid4()),
+            "event_type": "ACTIVE_PRESENCE_REQUESTED",
+            "schema_version": 1,
+            "tenant_id": tenant_id,
+            "session_id": session_id,
+            "participant_id": participant_id,
+            "actor_id": auth.user_id,
+            "actor_role": "teacher",
+            "source": "server",
+            "occurred_at": datetime.now(timezone.utc).isoformat(),
+            "policy_id": policy_id,
+            "payload": challenge_data,
+        }
+        try:
+            repository.append_event(evt)
+        except Exception as e:
+            logger.warning(f"Failed to persist ACTIVE_PRESENCE_REQUESTED: {e}")
+
+        msg = {
+            "type": "liveness_challenge",
+            **challenge_data,
+            "challenge_id": challenge.challenge_id,
+            "nonce": challenge.nonce,
+            "actions": challenge.actions,
+            "action_id": challenge.actions[0].lower(),
+            "action_label": challenge.actions[0].replace("_", " ").title(),
+            "sequence": challenge.actions,
+            "expires_at": int(challenge.expires_at.timestamp() * 1000),
+            "expires_sec": challenge_manager.CHALLENGE_TTL_SECONDS,
+        }
+        await manager.send_to_student(session_id, participant_id, msg)
+
+    if not created:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Liveness check is on cooldown for the selected participant(s)",
+        )
+
+    first = created[0]
     logger.info(
         "Liveness challenge triggered",
         extra={
@@ -1611,9 +1923,11 @@ async def trigger_liveness(
     )
     return {
         "status": "success",
-        "challenge_id": challenge_id,
-        "actions": actions,
-        "expires_sec": expires_sec,
+        "challenge_id": first["challenge_id"],
+        "nonce": first["nonce"],
+        "actions": first["actions"],
+        "expires_sec": challenge_manager.CHALLENGE_TTL_SECONDS,
+        "challenges": created,
     }
 
 
@@ -1684,7 +1998,7 @@ async def teacher_action(
         "actor_role": "teacher",
         "action_type": "TEACHER_ACTION",
         "target_user_id": target_pids[0] if len(target_pids) == 1 else None,
-        "target_resource": "session_cases" if target_case_ids else "participant",
+        "target_resource": "case" if target_case_ids else "participant",
         "details": {
             "action": action,
             "case_ids": target_case_ids,
@@ -1814,7 +2128,7 @@ async def execute_batch_teacher_actions(
         "actor_id": auth.user_id,
         "actor_role": "teacher",
         "action_type": "TEACHER_ACTION",
-        "target_resource": "session_cases",
+        "target_resource": "case",
         "details": {
             "action_type": action_type,
             "case_ids": payload.case_ids,
@@ -1977,12 +2291,14 @@ async def get_session_events(
         )
     _verify_session_tenant(session, auth)
 
+    fetch_limit = limit + 1
     if auth.role == UserRole.STUDENT:
         # Students only see own events and session-wide broadcasts
         events = repository.get_participant_events(
             session_id=session_id,
             participant_id=auth.user_id,
             from_sequence=since_sequence,
+            limit=fetch_limit,
         )
         # Redact private teacher notes for student viewers
         for evt in events:
@@ -1995,13 +2311,23 @@ async def get_session_events(
         events = repository.get_session_events(
             session_id=session_id,
             from_sequence=since_sequence,
-            limit=limit,
+            limit=fetch_limit,
         )
+
+    truncated = len(events) > limit
+    if truncated:
+        events = events[:limit]
+    next_sequence = (
+        events[-1]["server_sequence"] + 1
+        if truncated and events and events[-1].get("server_sequence") is not None
+        else None
+    )
 
     return {
         "session_id": session_id,
         "count": len(events),
         "events": events,
+        "next_sequence": next_sequence,
     }
 
 
@@ -2081,11 +2407,15 @@ async def storage_download(
     path: str = Query(..., description="Storage path of the artifact"),
     expires_at: int = Query(..., description="Expiration timestamp in epoch seconds"),
     signature: str = Query(..., description="HMAC SHA-256 signature"),
+    auth: AuthContext = Depends(get_auth_context),
 ):
     """
     Secure file download endpoint for local storage double.
-    Validates HMAC signature and expiration timestamp.
+    Requires authentication and, for session artifacts, session/resource access.
+    Validates HMAC signature and expiration timestamp for local storage.
     """
+    _authorize_storage_download(path, auth)
+
     if isinstance(storage_service, LocalStorageService):
         if not storage_service.verify_signed_url(
             path=path, expires_at=expires_at, signature=signature
@@ -2935,7 +3265,11 @@ async def get_session_report(
     # 2. Fetch or materialize report read model
     report = None if force_rebuild else repository.get_report_read_model(session_id)
     # Check if report exists and has modern structure
-    if not report or "session_overview" not in report or "observation_coverage" not in report:
+    if (
+        not isinstance(report, dict)
+        or "session_overview" not in report
+        or "observation_coverage" not in report
+    ):
         events = repository.get_session_events(session_id)
         resources = repository.get_session_resources(session_id)
         submissions = repository.get_session_submissions(session_id)
@@ -2944,6 +3278,7 @@ async def get_session_report(
             events=events,
             resources=resources,
             submissions=submissions,
+            participants=repository.list_session_participants(session_id),
         )
         report = report_model.model_dump()
         repository.upsert_report_read_model(report)
@@ -2974,6 +3309,7 @@ async def rebuild_session_report(
         events=events,
         resources=resources,
         submissions=submissions,
+        participants=repository.list_session_participants(session_id),
     )
     report_dict = report_model.model_dump()
     repository.upsert_report_read_model(report_dict)

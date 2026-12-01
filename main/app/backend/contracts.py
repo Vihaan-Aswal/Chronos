@@ -4,7 +4,6 @@ Workstream W2: Domain Contracts and Event Persistence
 Specification Version: 1.0 (Hackathon Baseline)
 """
 from __future__ import annotations
-from datetime import datetime
 from enum import Enum
 from typing import Any, Dict, List, Literal, Optional, Union
 import uuid

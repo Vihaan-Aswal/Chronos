@@ -9,6 +9,7 @@ import {
 import { MediaControlButton } from "../components/teacher/teacher-buttons.jsx";
 import { StateDot } from "../components/app/state.jsx";
 import { AlertIcon } from "../components/app/icons.jsx";
+import { apiFetch } from "../api/http.js";
 
 function MicIcon() {
   return (
@@ -330,6 +331,7 @@ function buildTeacherStageTiles(peers, cameraStudents) {
 }
 
 export default function HMSMeeting({
+  sessionId,
   userName,
   role = "guest",
   onLeave,
@@ -348,7 +350,7 @@ export default function HMSMeeting({
   const connectionKeyRef = useRef("");
 
   useEffect(() => {
-    const nextConnectionKey = `${userName}::${role}`;
+    const nextConnectionKey = `${userName}::${role}::${sessionId || ""}`;
     if (connectionKeyRef.current !== nextConnectionKey) {
       connectionKeyRef.current = nextConnectionKey;
       joinAttemptRef.current = false;
@@ -375,21 +377,57 @@ export default function HMSMeeting({
         setLoading(true);
         setError(null);
 
-        const tokenEndpoint =
-          import.meta.env.VITE_HMS_TOKEN_ENDPOINT ||
-          "http://localhost:8000/hms-token";
+        const backendBase =
+          import.meta.env.VITE_BACKEND_URL || "http://localhost:8000";
+        const isRealSession = Boolean(sessionId) && sessionId !== "default-session";
+        const needsAdmission = isRealSession && role !== "host";
+
+        if (needsAdmission) {
+          const admissionResponse = await withTimeout(
+            apiFetch(
+              `${backendBase}/session/${encodeURIComponent(sessionId)}/admission`,
+              {
+                method: "POST",
+                headers: {
+                  "Content-Type": "application/json",
+                },
+                signal: abortController.signal,
+                body: JSON.stringify({}),
+              },
+            ),
+            HMS_TOKEN_TIMEOUT_MS,
+            () => abortController.abort(),
+          );
+
+          if (!admissionResponse.ok) {
+            const errorData = await admissionResponse
+              .json()
+              .catch(() => ({ detail: "Failed to join the session" }));
+            throw new Error(errorData.detail || "Failed to join the session");
+          }
+        }
+
+        const tokenEndpoint = isRealSession
+          ? `${backendBase}/session/${encodeURIComponent(sessionId)}/meeting-token`
+          : import.meta.env.VITE_HMS_TOKEN_ENDPOINT ||
+            `${backendBase}/hms-token`;
 
         const response = await withTimeout(
-          fetch(tokenEndpoint, {
+          apiFetch(tokenEndpoint, {
             method: "POST",
             headers: {
               "Content-Type": "application/json",
             },
             signal: abortController.signal,
-            body: JSON.stringify({
-              user_name: userName,
-              role: role,
-            }),
+            body: JSON.stringify(
+              isRealSession
+                ? {}
+                : {
+                    user_name: userName,
+                    role: role,
+                    ...(sessionId ? { session_id: sessionId } : {}),
+                  },
+            ),
           }),
           HMS_TOKEN_TIMEOUT_MS,
           () => abortController.abort(),
@@ -445,7 +483,7 @@ export default function HMSMeeting({
       disposed = true;
       abortController.abort();
     };
-  }, [isConnected, userName, role, hmsActions]);
+  }, [isConnected, userName, role, sessionId, hmsActions]);
 
   async function toggleVideo() {
     await hmsActions.setLocalVideoEnabled(!videoOn);

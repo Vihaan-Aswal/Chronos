@@ -6,9 +6,32 @@ import { useEffect, useRef } from "react";
 const SIM_COUNT = 50;
 const SIM_PREFIX = "usr-sim-";
 const METRICS_INTERVAL_MS = 1000; // 1.0s Demo Clock
+const DEFAULT_TENANT_ID = "ten-00000001";
+
+function resolveTenantId() {
+  try {
+    if (typeof sessionStorage === "undefined") return DEFAULT_TENANT_ID;
+    const raw = sessionStorage.getItem("chronos_user");
+    if (!raw) return DEFAULT_TENANT_ID;
+    return JSON.parse(raw)?.app_metadata?.tenant_id || DEFAULT_TENANT_ID;
+  } catch {
+    return DEFAULT_TENANT_ID;
+  }
+}
 
 export function isSimulatedStudentId(id) {
   return String(id || "").startsWith(SIM_PREFIX) || String(id || "").startsWith("sim_");
+}
+
+export function canRunClassroomSimulator({
+  isProduction = import.meta.env.PROD,
+  enabledFlag = import.meta.env.VITE_ENABLE_CLASSROOM_SIMULATOR,
+  role =
+    typeof sessionStorage !== "undefined"
+      ? sessionStorage.getItem("chronos_role")
+      : null,
+} = {}) {
+  return !isProduction && enabledFlag === "true" && role === "teacher";
 }
 
 function clamp(value, min, max) {
@@ -42,6 +65,7 @@ function buildObservationEnvelope(
   userId,
   scenario,
   studentIndex,
+  tenantId,
 ) {
   const t = Date.now() / 1000;
   const jitter =
@@ -77,13 +101,18 @@ function buildObservationEnvelope(
 
   const score = clamp(baseScore + jitter, 0.1, 0.98);
   const nowIso = new Date().toISOString();
+  const cameraActive = scenario !== "technical_camera";
+  const orientationAway = scenario === "distracted";
+  const cueAway = scenario === "distracted";
+  const roundedYaw = Number(yaw.toFixed(1));
+  const roundedPitch = Number(pitch.toFixed(1));
 
   return {
     type: "metrics",
     event_id: `sim_evt_${userId}_${Date.now()}_${Math.floor(Math.random() * 10000)}`,
     event_type: "OBSERVATION_SAMPLE",
     schema_version: 1,
-    tenant_id: "ten-default",
+    tenant_id: tenantId,
     session_id: sessionId,
     participant_id: userId,
     actor_id: userId,
@@ -100,11 +129,17 @@ function buildObservationEnvelope(
       sample_id: `samp_${userId}_${Date.now()}`,
       sample_timestamp: nowIso,
       usable,
+      camera_active: cameraActive,
       face_count: faceCount,
       quality_score: qualityScore,
+      yaw_deg: roundedYaw,
+      pitch_deg: roundedPitch,
+      roll_deg: 0.0,
+      orientation_away: orientationAway,
+      cue_away: cueAway,
       head_pose: {
-        yaw_deg: Number(yaw.toFixed(1)),
-        pitch_deg: Number(pitch.toFixed(1)),
+        yaw_deg: roundedYaw,
+        pitch_deg: roundedPitch,
         roll_deg: 0.0,
       },
       technical_reasons: technicalReasons,
@@ -121,7 +156,7 @@ export default function useClassroomSimulator(sessionId, enabled) {
   const intervalsRef = useRef([]);
 
   useEffect(() => {
-    if (!sessionId || !enabled) {
+    if (!sessionId || !enabled || !canRunClassroomSimulator()) {
       socketsRef.current.forEach((ws) => {
         try {
           ws.close();
@@ -137,12 +172,12 @@ export default function useClassroomSimulator(sessionId, enabled) {
 
     const wsBase =
       import.meta.env.VITE_BACKEND_WS_URL || "ws://localhost:8000";
+    const tenantId = resolveTenantId();
 
     for (let i = 1; i <= SIM_COUNT; i += 1) {
       const padded = String(i).padStart(2, "0");
       const userId = `${SIM_PREFIX}${padded}`;
-      // Each simulated student socket uses its own distinct cryptographic participant token
-      const simToken = `mock-jwt:${userId}:ten-default:student`;
+      const simToken = `mock-jwt:${userId}:${tenantId}:student`;
       const url = `${wsBase}/ws/engagement/${sessionId}?token=${simToken}`;
 
       let ws = null;
@@ -165,6 +200,7 @@ export default function useClassroomSimulator(sessionId, enabled) {
             userId,
             scenario,
             i,
+            tenantId,
           );
 
           try {

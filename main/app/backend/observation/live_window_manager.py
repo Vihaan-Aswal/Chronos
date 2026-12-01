@@ -6,6 +6,7 @@ transitions to connected teacher WebSockets.
 """
 from __future__ import annotations
 import asyncio
+from dataclasses import dataclass
 from datetime import datetime, timezone, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 import uuid
@@ -13,7 +14,8 @@ import uuid
 from chronos_logging import get_logger
 from observation.config import ObservationClockConfig, get_config
 from observation.classifier import UsableSegmentClassifier
-from observation.window_evaluator import WindowEvaluator, _normalize_dt
+from observation.window_evaluator import WindowEvaluator
+from time_utils import normalize_optional_dt
 from observation.state_machine import ObservationStateMachine
 from websocket_manager import manager
 
@@ -72,6 +74,20 @@ class ParticipantWindowBuffer:
             window_start=self.window_start,
             window_end=self.window_end,
         )
+
+
+@dataclass
+class FinalizedWindowSnapshot:
+    """Detached window state finalized outside the global buffer lock."""
+
+    evaluator: WindowEvaluator
+    session_id: str
+    participant_id: str
+    tenant_id: str
+    policy_id: str
+    is_demo: bool
+    config: ObservationClockConfig
+    window_end: datetime
 
 
 class LiveWindowManager:
@@ -137,9 +153,10 @@ class LiveWindowManager:
         occurred_at: Optional[Union[datetime, str]] = None,
     ) -> bool:
         """Buffers an incoming observation sample into the active window."""
-        dt = _normalize_dt(occurred_at) or datetime.now(timezone.utc)
+        dt = normalize_optional_dt(occurred_at) or datetime.now(timezone.utc)
         key = (session_id, participant_id)
 
+        snapshot: Optional[FinalizedWindowSnapshot] = None
         async with self._lock:
             if key not in self._buffers:
                 self._buffers[key] = ParticipantWindowBuffer(
@@ -152,116 +169,159 @@ class LiveWindowManager:
                 )
             buf = self._buffers[key]
 
-            # If incoming sample is far ahead of current window end, finalize past windows
+            # Detach the stale window under the lock, but never finalize under it.
             if dt > (buf.window_end + timedelta(seconds=buf.config.late_event_grace_sec)):
-                await self._finalize_single_buffer_locked(buf, dt)
+                snapshot = self._detach_snapshot_locked(buf)
 
-            return buf.add_sample(sample_data, timestamp=dt)
+            added = buf.add_sample(sample_data, timestamp=dt)
+
+        if snapshot is not None:
+            await self._finalize_snapshot(snapshot)
+        return added
 
     async def evaluate_elapsed_windows(self, current_time: Optional[datetime] = None):
         """Scans all active participant buffers and finalizes any elapsed windows."""
         now = current_time or datetime.now(timezone.utc)
+        snapshots: List[FinalizedWindowSnapshot] = []
         async with self._lock:
             for key, buf in list(self._buffers.items()):
                 if buf.is_window_elapsed(now):
-                    await self._finalize_single_buffer_locked(buf, now)
+                    snapshots.append(self._detach_snapshot_locked(buf))
 
-    async def _finalize_single_buffer_locked(
-        self, buf: ParticipantWindowBuffer, current_time: datetime
-    ):
-        """Internal helper to finalize a buffer and emit durable events."""
-        finalized_payload = buf.evaluator.finalize()
-        repo = self._get_repository()
+        if snapshots:
+            await asyncio.gather(
+                *(self._finalize_snapshot(snapshot) for snapshot in snapshots)
+            )
 
-        # Retrieve current projection state to initialize state machine
-        current_proj = repo.get_participant_projection(buf.session_id, buf.participant_id) if repo else {}
-        if not current_proj:
-            current_proj = {}
-
-        sm = ObservationStateMachine(
-            config=buf.config,
+    def _detach_snapshot_locked(
+        self, buf: ParticipantWindowBuffer
+    ) -> FinalizedWindowSnapshot:
+        """Snapshot the completed window and advance the live buffer."""
+        snapshot = FinalizedWindowSnapshot(
+            evaluator=buf.evaluator,
+            session_id=buf.session_id,
+            participant_id=buf.participant_id,
+            tenant_id=buf.tenant_id,
+            policy_id=buf.policy_id,
             is_demo=buf.is_demo,
-            initial_warning_streak=current_proj.get("warning_streak", 0),
-            initial_clean_streak=current_proj.get("clean_streak", 0),
-            initial_attention_pattern=current_proj.get("attention_pattern", "UNKNOWN"),
-            initial_case_state=current_proj.get("case_state", "NONE"),
+            config=buf.config,
+            window_end=buf.window_end,
         )
-        if current_proj.get("no_data_start_iso"):
-            try:
-                sm.no_data_start_time = datetime.fromisoformat(
-                    current_proj["no_data_start_iso"].replace("Z", "+00:00")
-                )
-            except Exception:
-                sm.no_data_start_time = None
+        buf.advance_to_next_window()
+        return snapshot
 
-        win_end_iso = finalized_payload.get("window_end") or buf.window_end.isoformat()
-        eval_result = sm.evaluate_window(finalized_payload, timestamp=win_end_iso)
-
-        finalized_payload["warning_streak"] = sm.warning_streak
-        finalized_payload["clean_streak"] = sm.clean_streak
-
-        window_evt = {
-            "event_id": str(uuid.uuid4()),
-            "event_type": "WINDOW_FINALIZED",
-            "schema_version": 1,
-            "tenant_id": buf.tenant_id,
-            "session_id": buf.session_id,
-            "participant_id": buf.participant_id,
-            "actor_id": "system",
-            "actor_role": "system",
-            "source": "server",
-            "occurred_at": win_end_iso,
-            "policy_id": buf.policy_id,
-            "is_demo": buf.is_demo,
-            "payload": finalized_payload,
-        }
-
+    async def _finalize_snapshot(self, snapshot: FinalizedWindowSnapshot):
+        """Finalize a detached window outside the global buffer lock."""
         try:
-            persisted_evt = repo.append_event(window_evt) if repo else window_evt
-            updated_proj = repo.get_participant_projection(buf.session_id, buf.participant_id) if repo else {}
+            finalized_payload = snapshot.evaluator.finalize()
+            repo = self._get_repository()
+
+            # Synchronous repository access must never block the event loop.
+            current_proj = (
+                await asyncio.to_thread(
+                    repo.get_participant_projection,
+                    snapshot.session_id,
+                    snapshot.participant_id,
+                )
+                if repo
+                else {}
+            ) or {}
+
+            sm = ObservationStateMachine(
+                config=snapshot.config,
+                is_demo=snapshot.is_demo,
+                initial_warning_streak=current_proj.get("warning_streak", 0),
+                initial_clean_streak=current_proj.get("clean_streak", 0),
+                initial_attention_pattern=current_proj.get("attention_pattern", "UNKNOWN"),
+                initial_case_state=current_proj.get("case_state", "NONE"),
+            )
+            if current_proj.get("no_data_start_iso"):
+                try:
+                    sm.no_data_start_time = datetime.fromisoformat(
+                        current_proj["no_data_start_iso"].replace("Z", "+00:00")
+                    )
+                except Exception:
+                    sm.no_data_start_time = None
+
+            win_end_iso = (
+                finalized_payload.get("window_end")
+                or snapshot.window_end.isoformat()
+            )
+            sm.evaluate_window(finalized_payload, timestamp=win_end_iso)
+
+            finalized_payload["warning_streak"] = sm.warning_streak
+            finalized_payload["clean_streak"] = sm.clean_streak
+
+            window_evt = {
+                "event_id": str(uuid.uuid4()),
+                "event_type": "WINDOW_FINALIZED",
+                "schema_version": 1,
+                "tenant_id": snapshot.tenant_id,
+                "session_id": snapshot.session_id,
+                "participant_id": snapshot.participant_id,
+                "actor_id": "system",
+                "actor_role": "system",
+                "source": "server",
+                "occurred_at": win_end_iso,
+                "policy_id": snapshot.policy_id,
+                "is_demo": snapshot.is_demo,
+                "payload": finalized_payload,
+            }
+
+            if repo:
+                await asyncio.to_thread(repo.append_event, window_evt)
+                updated_proj = await asyncio.to_thread(
+                    repo.get_participant_projection,
+                    snapshot.session_id,
+                    snapshot.participant_id,
+                )
+            else:
+                updated_proj = {}
 
             logger.info(
-                f"Live window finalized for {buf.participant_id} in {buf.session_id}: {finalized_payload.get('classification')}",
+                f"Live window finalized for {snapshot.participant_id} in {snapshot.session_id}: {finalized_payload.get('classification')}",
                 extra={
                     "event_type": "WINDOW_FINALIZED",
-                    "session_id": buf.session_id,
-                    "participant_id": buf.participant_id,
+                    "session_id": snapshot.session_id,
+                    "participant_id": snapshot.participant_id,
                     "classification": finalized_payload.get("classification"),
                     "warning_streak": sm.warning_streak,
                     "clean_streak": sm.clean_streak,
                 },
             )
 
-            # Broadcast to connected teacher WebSockets
+            # Broadcast to connected teacher WebSockets outside the lock.
             await manager.broadcast_to_teachers(
-                buf.session_id,
+                snapshot.session_id,
                 {
                     "type": "WINDOW_FINALIZED",
                     "event_type": "WINDOW_FINALIZED",
-                    "session_id": buf.session_id,
-                    "participant_id": buf.participant_id,
-                    "user_id": buf.participant_id,
+                    "session_id": snapshot.session_id,
+                    "participant_id": snapshot.participant_id,
+                    "user_id": snapshot.participant_id,
                     "payload": finalized_payload,
-                    "projection": updated_proj,
+                    "projection": updated_proj or {},
                     "timestamp": win_end_iso,
                 },
             )
         except Exception as e:
             logger.error(f"Failed to commit finalized window event: {e}", exc_info=True)
 
-        # Advance buffer to next window
-        buf.advance_to_next_window()
-
     async def flush_session(self, session_id: str):
         """Evaluates and clears all participant buffers for an ending session."""
-        now = datetime.now(timezone.utc)
+        snapshots: List[FinalizedWindowSnapshot] = []
         async with self._lock:
             keys_to_remove = [k for k in self._buffers if k[0] == session_id]
             for key in keys_to_remove:
                 buf = self._buffers[key]
                 if buf.evaluator.segments:
-                    await self._finalize_single_buffer_locked(buf, now)
+                    snapshots.append(self._detach_snapshot_locked(buf))
                 del self._buffers[key]
+
+        if snapshots:
+            await asyncio.gather(
+                *(self._finalize_snapshot(snapshot) for snapshot in snapshots)
+            )
 
     async def clear_session(self, session_id: str):
         """Discards in-memory buffers for a session without finalizing."""

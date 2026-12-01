@@ -279,6 +279,7 @@ class ProjectionEngine:
         events: List[Dict[str, Any]],
         resources: Optional[List[Dict[str, Any]]] = None,
         submissions: Optional[List[Dict[str, Any]]] = None,
+        participants: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """
         Builds the authoritative post-session ReportReadModel from event stream replay.
@@ -289,6 +290,7 @@ class ProjectionEngine:
             events=events,
             resources=resources,
             submissions=submissions,
+            participants=participants,
         )
         return report_obj.model_dump()
 

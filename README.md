@@ -125,31 +125,42 @@ For local testing, disable email confirmation so test accounts can sign up and l
 
 ### Create the required tables
 
-Open the **SQL Editor** in Supabase and run the following SQL:
+The SQL migrations in `main/app/backend/migrations/` are the single source of
+truth. Open the **SQL Editor** in Supabase and run them in order:
 
-```sql
-CREATE TABLE IF NOT EXISTS identity_embeddings (
-  user_id UUID PRIMARY KEY REFERENCES auth.users(id) ON DELETE CASCADE,
-  embedding JSONB NOT NULL,
-  created_at TIMESTAMP WITH TIME ZONE DEFAULT timezone('utc'::text, now()) NOT NULL
-);
+0. `000_live_preflight.sql` — only for projects that already have the old
+   hand-written `identity_embeddings` / `session_analytics` tables. It renames
+   those non-destructively and creates the private artifact bucket.
+1. `001_secure_platform_foundation.sql`
+2. `002_durable_events_and_projections.sql`
+3. `003_retention_holds_and_privacy.sql`
 
-CREATE TABLE IF NOT EXISTS session_analytics (
-  id UUID DEFAULT gen_random_uuid() PRIMARY KEY,
-  session_id TEXT NOT NULL,
-  teacher_id UUID REFERENCES auth.users(id) ON DELETE CASCADE,
-  start_time TIMESTAMP WITH TIME ZONE NOT NULL,
-  end_time TIMESTAMP WITH TIME ZONE NOT NULL,
-  duration_minutes FLOAT NOT NULL,
-  avg_engagement_score FLOAT NOT NULL,
-  total_students INTEGER NOT NULL,
-  metrics_timeline JSONB DEFAULT '[]'::jsonb,
-  confusion_hotspots JSONB DEFAULT '[]'::jsonb,
-  at_risk_students JSONB DEFAULT '[]'::jsonb,
-  tpi FLOAT,
-  created_at TIMESTAMP WITH TIME ZONE DEFAULT timezone('utc'::text, now()) NOT NULL
-);
-```
+Each migration is idempotent (`CREATE TABLE IF NOT EXISTS`) and uses TEXT
+identifiers so application IDs such as `ten-00000001` and `usr-sim-01` fit.
+Do not create the tables by hand; hand-written tables drift from the repository
+code and break authentication, event persistence, and erasure.
+
+If you already created the old hand-written tables, run
+`migrations/000_live_preflight.sql` first: it renames the conflicting
+`identity_embeddings` and `session_analytics` tables to `legacy_*` instead of
+dropping them, so their rows stay available for export.
+
+If you need to roll back the event/projection migration, run
+`migrations/002_rollback.sql`.
+
+### Create the storage bucket
+
+The backend defaults to Supabase storage and uploads assessment artifacts to a
+bucket named `chronos-artifacts`. Create it once in the Supabase dashboard:
+
+1. Open **Storage**
+2. Create a new bucket named `chronos-artifacts`
+3. Keep it **private** (do not enable public access)
+4. Apply the bucket policies that let the backend service role read/write it
+
+Without this private bucket, resource and answer uploads fail after the storage
+provider default changed to Supabase. For local development you can instead set
+`STORAGE_PROVIDER=local` and `STORAGE_LOCAL_DIR`.
 
 ---
 
@@ -170,6 +181,11 @@ Chronos uses 100ms for WebRTC-based video conferencing.
    - **Room ID**
    - **Space ID** if your setup requires it
 
+6. Open the template used by that room. Turn off **Browser Recording**,
+   **HLS/RTMP recording**, **transcription**, and **AI summary** for the host and
+   guest roles. `POST /session/{id}/start` returns `412` with the exact
+   violation if any recording or transcription permission is enabled.
+
 ---
 
 ## 3. Environment configuration
@@ -189,6 +205,21 @@ Copy `.env.example` to `.env` and add the following values:
 ```env
 SUPABASE_URL=https://your-project.supabase.co
 SUPABASE_SERVICE_ROLE_KEY=your-service-role-key
+
+# Optional. When set, HS256 session tokens are verified locally.
+# Leave it unset and Chronos verifies tokens through Supabase Auth using the
+# service-role client. The service-role key is never used as a signing secret.
+# SUPABASE_JWT_SECRET=your-project-jwt-secret
+
+# Optional. Set to "production" for production deployments. This disables the
+# mock auth token path and requires durable storage.
+# ENV=production
+
+# Storage: "supabase" (recommended) or "local". When a Supabase client is
+# available the default is Supabase. A local provider in production requires
+# STORAGE_LOCAL_DIR to point at durable disk.
+# STORAGE_PROVIDER=supabase
+# STORAGE_LOCAL_DIR=./storage
 
 HMS_ACCESS_KEY=your-hms-access-key
 HMS_SECRET=your-hms-secret
@@ -246,6 +277,12 @@ venv\Scripts\activate
 pip install -r requirements.txt
 uvicorn main:app --reload
 ```
+
+> **Run one worker.** WebSocket tickets, presence challenges, and the rate
+> limiter live in process memory. Do not set `WEB_CONCURRENCY` or
+> `UVICORN_WORKERS` above 1: the backend refuses to start with a clear error.
+> Moving that state to Redis or another shared store is required before scaling
+> horizontally.
 
 ### Start the frontend
 
@@ -322,7 +359,8 @@ Run from a shell where the backend virtual environment is activated:
 ```bash
 cd main/app/backend
 python -m compileall .
-pytest tests/
+python -m pytest -m "not load" -q
+python -m pytest -m "not load" -q --cov=. --cov-fail-under=80
 ```
 
 ### Baseline script

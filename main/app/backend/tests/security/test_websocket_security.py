@@ -3,9 +3,12 @@ Security Test Suite for Chronos WebSockets.
 Covers connection admission, ticket single-use enforcement, role spoofing, cross-session isolation, and message integrity.
 """
 import time
+from datetime import datetime, timezone
 import pytest
 from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
 from main import app
+import main
 from auth.ws_ticket import ws_ticket_manager
 from tests.conftest import generate_test_jwt, MockSupabaseClient
 from tests.fixtures.synthetic_factories import (
@@ -76,6 +79,215 @@ class TestWebSocketSecurity:
         with pytest.raises(Exception):
             with client.websocket_connect("/ws/engagement/ses-alpha-1") as ws:
                 ws.send_text('{"type": "OBSERVATION"}')
+
+    def test_ws_handlers_reuse_the_shared_jwt_validator(
+        self, client, populated_db_ws, monkeypatch
+    ):
+        """WebSocket auth must not construct a fresh validator per socket."""
+        import main
+
+        def fail_on_direct_construction(*_args, **_kwargs):
+            raise AssertionError("WebSocket handler constructed JWTValidator directly")
+
+        monkeypatch.setattr(main, "JWTValidator", fail_on_direct_construction)
+
+        student_token = generate_test_jwt("usr-stud-1", "ten-001", "student")
+        with client.websocket_connect(
+            f"/ws/engagement/ses-alpha-1?token={student_token}"
+        ) as ws:
+            ws.send_text('{"type": "OBSERVATION_SAMPLE", "payload": {"usable": true}}')
+
+        teacher_token = generate_test_jwt("usr-teach-1", "ten-001", "teacher")
+        with client.websocket_connect(
+            f"/ws/teacher/ses-alpha-1?token={teacher_token}"
+        ):
+            pass
+
+    def test_observation_samples_cache_session_and_consent(
+        self, client, populated_db_ws, monkeypatch
+    ):
+        """Five samples on one socket should not repeat session/consent lookups."""
+        counts = {"session": 0, "consent": 0}
+        original_session = main.repository.get_session
+        original_consent = main.repository.get_consent_status
+
+        def counted_session(*args, **kwargs):
+            counts["session"] += 1
+            return original_session(*args, **kwargs)
+
+        def counted_consent(*args, **kwargs):
+            counts["consent"] += 1
+            return original_consent(*args, **kwargs)
+
+        monkeypatch.setattr(main.repository, "get_session", counted_session)
+        monkeypatch.setattr(main.repository, "get_consent_status", counted_consent)
+
+        student_token = generate_test_jwt("usr-stud-1", "ten-001", "student")
+        teacher_token = generate_test_jwt("usr-teach-1", "ten-001", "teacher")
+
+        with client.websocket_connect(
+            f"/ws/teacher/ses-alpha-1?token={teacher_token}"
+        ) as teacher_ws:
+            with client.websocket_connect(
+                f"/ws/engagement/ses-alpha-1?token={student_token}"
+            ) as student_ws:
+                before = dict(counts)
+                for i in range(5):
+                    student_ws.send_json(
+                        {
+                            "type": "OBSERVATION_SAMPLE",
+                            "occurred_at": datetime.now(timezone.utc).isoformat(),
+                            "payload": {"sample_id": f"s-{i}", "usable": True},
+                        }
+                    )
+                    received = teacher_ws.receive_json()
+                    assert received["participant_id"] == "usr-stud-1"
+
+                assert counts["session"] - before["session"] == 1
+                assert counts["consent"] - before["consent"] == 1
+
+    def test_attention_consent_cache_expires_after_five_seconds(
+        self, client, populated_db_ws, monkeypatch
+    ):
+        class FakeClock:
+            def __init__(self):
+                self.value = 1000.0
+
+            def monotonic(self):
+                return self.value
+
+        clock = FakeClock()
+        monkeypatch.setattr(main.time, "monotonic", clock.monotonic)
+
+        counts = {"session": 0, "consent": 0}
+        original_session = main.repository.get_session
+        original_consent = main.repository.get_consent_status
+
+        def counted_session(*args, **kwargs):
+            counts["session"] += 1
+            return original_session(*args, **kwargs)
+
+        def counted_consent(*args, **kwargs):
+            counts["consent"] += 1
+            return original_consent(*args, **kwargs)
+
+        monkeypatch.setattr(main.repository, "get_session", counted_session)
+        monkeypatch.setattr(main.repository, "get_consent_status", counted_consent)
+
+        student_token = generate_test_jwt("usr-stud-1", "ten-001", "student")
+        teacher_token = generate_test_jwt("usr-teach-1", "ten-001", "teacher")
+
+        with client.websocket_connect(
+            f"/ws/teacher/ses-alpha-1?token={teacher_token}"
+        ) as teacher_ws:
+            with client.websocket_connect(
+                f"/ws/engagement/ses-alpha-1?token={student_token}"
+            ) as student_ws:
+                before = dict(counts)
+                student_ws.send_json(
+                    {
+                        "type": "OBSERVATION_SAMPLE",
+                        "occurred_at": datetime.now(timezone.utc).isoformat(),
+                        "payload": {"sample_id": "consent-1", "usable": True},
+                    }
+                )
+                assert teacher_ws.receive_json()["participant_id"] == "usr-stud-1"
+                assert counts["session"] - before["session"] == 1
+                assert counts["consent"] - before["consent"] == 1
+
+                main.repository.record_consent(
+                    {
+                        "tenant_id": "ten-001",
+                        "subject_id": "usr-stud-1",
+                        "session_id": "ses-alpha-1",
+                        "scope": "ATTENTION_TELEMETRY",
+                        "grant_or_decline": "DECLINE",
+                    }
+                )
+
+                clock.value += 5.5
+                student_ws.send_json(
+                    {
+                        "type": "OBSERVATION_SAMPLE",
+                        "occurred_at": datetime.now(timezone.utc).isoformat(),
+                        "payload": {"sample_id": "consent-2", "usable": True},
+                    }
+                )
+
+                for _ in range(100):
+                    if counts["consent"] - before["consent"] >= 2:
+                        break
+                    time.sleep(0.01)
+
+                assert counts["consent"] - before["consent"] == 2
+                assert counts["session"] - before["session"] == 1
+                events = populated_db_ws.table("session_events").select("*").execute().data
+                samples = [
+                    e
+                    for e in events
+                    if e["event_type"] == "OBSERVATION_SAMPLE"
+                    and e.get("session_id") == "ses-alpha-1"
+                ]
+                assert len(samples) == 1
+
+    def test_simulated_actor_requires_demo_session(self, client, populated_db_ws):
+        live_sim = "usr-sim-live"
+        demo_sim = "usr-sim-demo"
+        demo_session_id = "ses-alpha-demo"
+        populated_db_ws.table("sessions").insert(
+            make_synthetic_session(
+                session_id=demo_session_id,
+                tenant_id="ten-001",
+                teacher_id="usr-teach-1",
+                status="ACTIVE",
+                is_demo=True,
+            )
+        ).execute()
+        populated_db_ws.table("session_participants").insert(
+            [
+                {
+                    "session_id": "ses-alpha-1",
+                    "user_id": live_sim,
+                    "tenant_id": "ten-001",
+                    "status": "ADMITTED",
+                    "role": "student",
+                },
+                {
+                    "session_id": demo_session_id,
+                    "user_id": demo_sim,
+                    "tenant_id": "ten-001",
+                    "status": "ADMITTED",
+                    "role": "student",
+                },
+            ]
+        ).execute()
+
+        live_token = generate_test_jwt(live_sim, "ten-001", "student")
+        with pytest.raises(WebSocketDisconnect) as exc:
+            with client.websocket_connect(
+                f"/ws/engagement/ses-alpha-1?token={live_token}"
+            ):
+                pass
+        assert exc.value.code == 4403
+
+        ticket = client.post(
+            "/ws/ticket",
+            headers={"Authorization": f"Bearer {live_token}"},
+            json={"session_id": "ses-alpha-1", "channel": "engagement"},
+        )
+        assert ticket.status_code == 403
+
+        demo_token = generate_test_jwt(demo_sim, "ten-001", "student")
+        with client.websocket_connect(
+            f"/ws/engagement/{demo_session_id}?token={demo_token}"
+        ) as demo_ws:
+            demo_ws.send_json(
+                {
+                    "type": "OBSERVATION_SAMPLE",
+                    "occurred_at": datetime.now(timezone.utc).isoformat(),
+                    "payload": {"sample_id": "demo-s-1", "usable": True},
+                }
+            )
 
     def test_valid_ticket_allows_connection(self, client, populated_db_ws):
         """Student requests ticket and connects successfully to engagement WebSocket."""

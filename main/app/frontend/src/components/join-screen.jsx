@@ -32,6 +32,9 @@ function JoinScreen({ user, onJoin, role = "student", token }) {
   const [result, setResult] = useState(null);
   const [showPrivacyModal, setShowPrivacyModal] = useState(false);
   const [consents, setConsents] = useState({});
+  const [consentConfirmed, setConsentConfirmed] = useState(false);
+  const pendingConsentJoinRef = useRef(false);
+  const consentSaveFailedRef = useRef(false);
 
   const userId = user?.id || user?.user_id || "unknown-user";
   const cameraOff = Boolean(mediaError);
@@ -214,8 +217,28 @@ function JoinScreen({ user, onJoin, role = "student", token }) {
     setResult({ tone: "flag", title, message });
   }
 
-  async function handleJoin() {
+  async function persistConsent(selectedConsents) {
+    if (!token) return true;
+    try {
+      await recordConsent(token, { scopes: selectedConsents });
+      return true;
+    } catch (e) {
+      console.warn("Failed to persist consent:", e);
+      return false;
+    }
+  }
+
+  async function handleJoin({ consentsOverride = null } = {}) {
     if (loading) return;
+
+    if (consentSaveFailedRef.current) {
+      flag(
+        "Your consent choices were not saved",
+        "Check the connection and confirm your choices again before joining.",
+      );
+      setShowPrivacyModal(true);
+      return;
+    }
 
     if (userId === "unknown-user") {
       flag(
@@ -281,6 +304,14 @@ function JoinScreen({ user, onJoin, role = "student", token }) {
     const normalizedEmb = normalize(arr);
     pendingEmbeddingRef.current = normalizedEmb;
 
+    const requiresConsent = () => {
+      if (consentsOverride || consentConfirmed) return false;
+      pendingConsentJoinRef.current = true;
+      setLoading(false);
+      setShowPrivacyModal(true);
+      return true;
+    };
+
     let info;
     try {
       info = await fetchIdentity(userId);
@@ -290,6 +321,7 @@ function JoinScreen({ user, onJoin, role = "student", token }) {
     }
 
     if (!info || !info.exists) {
+      if (requiresConsent()) return;
       const r = await registerIdentity(userId, normalizedEmb);
       setLoading(false);
       if (r && r.status === "success") {
@@ -305,6 +337,7 @@ function JoinScreen({ user, onJoin, role = "student", token }) {
 
     const stored = info.embedding || [];
     if (!stored || !stored.length) {
+      if (requiresConsent()) return;
       const r = await registerIdentity(userId, normalizedEmb);
       setLoading(false);
       if (r && r.status === "success") {
@@ -366,6 +399,40 @@ function JoinScreen({ user, onJoin, role = "student", token }) {
       "The face could not be re-registered",
       r?.message || "Try again with even light and a centred face.",
     );
+  }
+
+  async function handleConsentConfirm(selectedConsents) {
+    setConsents(selectedConsents);
+    setShowPrivacyModal(false);
+
+    const saved = await persistConsent(selectedConsents);
+    if (!saved) {
+      consentSaveFailedRef.current = true;
+      pendingConsentJoinRef.current = false;
+      flag(
+        "Your consent choices were not saved",
+        "Check the connection and confirm your choices again before joining.",
+      );
+      return;
+    }
+    consentSaveFailedRef.current = false;
+    setConsentConfirmed(true);
+
+    if (
+      !selectedConsents.CAMERA_LOCAL_PROCESSING ||
+      !selectedConsents.IDENTITY_ENROLLMENT
+    ) {
+      sessionStorage.setItem("chronos_camera_optional", "true");
+      sessionStorage.setItem("chronos_alternative_verification", "true");
+      pendingConsentJoinRef.current = false;
+      onJoin?.();
+      return;
+    }
+
+    if (pendingConsentJoinRef.current) {
+      pendingConsentJoinRef.current = false;
+      await handleJoin({ consentsOverride: selectedConsents });
+    }
   }
 
   const faceCheck = cameraOff
@@ -635,23 +702,12 @@ function JoinScreen({ user, onJoin, role = "student", token }) {
 
       <PreJoinNoticeModal
         isOpen={showPrivacyModal}
-        onClose={() => setShowPrivacyModal(false)}
-        initialConsents={consents}
-        onConfirm={async (selectedConsents) => {
-          setConsents(selectedConsents);
+        onClose={() => {
+          pendingConsentJoinRef.current = false;
           setShowPrivacyModal(false);
-          if (token) {
-            try {
-              await recordConsent(token, { scopes: selectedConsents });
-            } catch (e) {
-              console.warn("Failed to persist consent:", e);
-            }
-          }
-          if (!selectedConsents.CAMERA_LOCAL_PROCESSING || !selectedConsents.IDENTITY_ENROLLMENT) {
-            sessionStorage.setItem("chronos_camera_optional", "true");
-            onJoin?.();
-          }
         }}
+        initialConsents={consents}
+        onConfirm={handleConsentConfirm}
       />
     </div>
   );

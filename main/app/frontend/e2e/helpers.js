@@ -25,7 +25,18 @@ export async function seedSession(page, { role = "teacher", user = FAKE_USER } =
   );
 }
 
+export async function mockWebSocketTicket(page) {
+  await page.route(/\/ws\/ticket/, (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ ticket: "wst_e2e" }),
+    }),
+  );
+}
+
 export async function mockTeacherSocket(page, { students = STUDENTS } = {}) {
+  await mockWebSocketTicket(page);
   await page.routeWebSocket(/\/ws\/teacher\//, (ws) => {
     ws.onMessage(() => {});
     let i = 0;
@@ -72,6 +83,7 @@ export async function mockTeacherSocket(page, { students = STUDENTS } = {}) {
 }
 
 export async function mockStudentSocket(page, { nudge = false } = {}) {
+  await mockWebSocketTicket(page);
   await page.routeWebSocket(/\/ws\/engagement\//, (ws) => {
     ws.onMessage(() => {});
     if (nudge) {

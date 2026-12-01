@@ -21,7 +21,7 @@ from __future__ import annotations
 import secrets
 import threading
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timezone, timedelta
 from enum import Enum
 from typing import Any, Dict, List, Optional, Tuple, Union
@@ -72,18 +72,6 @@ OPPOSING_PAIRS = {
 
 def _now_utc() -> datetime:
     return datetime.now(timezone.utc)
-
-
-def _parse_dt(dt_val: Optional[Union[datetime, str]]) -> datetime:
-    if dt_val is None:
-        return _now_utc()
-    if isinstance(dt_val, datetime):
-        return dt_val if dt_val.tzinfo is not None else dt_val.replace(tzinfo=timezone.utc)
-    try:
-        dt = datetime.fromisoformat(str(dt_val).replace("Z", "+00:00"))
-        return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
-    except Exception:
-        return _now_utc()
 
 
 @dataclass

@@ -1,8 +1,8 @@
-const BASE = import.meta.env.VITE_BACKEND_URL || "http://localhost:8000";
+import { apiFetch } from "./http.js";
 
 export async function listRecords(teacherId) {
-  const res = await fetch(
-    `${BASE}/session/analytics/list?teacher_id=${encodeURIComponent(teacherId)}`,
+  const res = await apiFetch(
+    `/session/analytics/list?teacher_id=${encodeURIComponent(teacherId)}`,
   );
   if (!res.ok) throw new Error(`Failed to load records: ${res.status}`);
   const data = await res.json();
@@ -10,7 +10,7 @@ export async function listRecords(teacherId) {
 }
 
 export async function loadRecord(sessionId, signal) {
-  const res = await fetch(`${BASE}/session/${sessionId}/analytics`, {
+  const res = await apiFetch(`/session/${sessionId}/analytics`, {
     signal,
   });
   if (!res.ok) throw new Error(`Failed to load record: ${res.status}`);

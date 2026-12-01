@@ -14,7 +14,6 @@ Provides domain logic for publishing, managing, and securing assessment resource
 """
 from __future__ import annotations
 
-import os
 import urllib.parse
 import uuid
 from datetime import datetime, timezone
@@ -25,14 +24,13 @@ from contracts import ActorRole, EventEnvelope, EventSource, EventType, PolicyId
 from repository import ChronosDomainRepository
 from storage.storage_service import (
     DEFAULT_SIGNED_URL_TTL_SECONDS,
-    MAX_FILE_SIZE_BYTES,
     StorageService,
-    StorageValidationError,
     compute_content_hash,
     generate_resource_storage_path,
     get_storage_service,
     validate_file_content,
 )
+from time_utils import parse_iso_datetime
 
 logger = get_logger("chronos.assessment.resource_service")
 
@@ -40,15 +38,6 @@ logger = get_logger("chronos.assessment.resource_service")
 MAX_PRIMARY_QUESTION_PAPERS: int = 1
 MAX_SUPPLEMENTARY_RESOURCES: int = 5
 MAX_EXTERNAL_LINKS: int = 5
-
-
-def parse_iso_datetime(iso_str: str) -> datetime:
-    """Parses ISO-8601 string to a timezone-aware UTC datetime."""
-    clean = iso_str.replace("Z", "+00:00")
-    dt = datetime.fromisoformat(clean)
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt
 
 
 class ResourceService:

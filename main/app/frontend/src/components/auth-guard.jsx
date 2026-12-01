@@ -14,11 +14,12 @@
  */
 
 import { useEffect, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { useLocation, useNavigate } from "react-router-dom";
 import { supabase } from "../supabase-client";
 
 export default function AuthGuard({ children }) {
   const navigate = useNavigate();
+  const location = useLocation();
   // null  = still checking
   // true  = authenticated, render children
   // false = unauthenticated, redirect fired
@@ -71,9 +72,14 @@ export default function AuthGuard({ children }) {
   // Redirect once we know the user is not authenticated
   useEffect(() => {
     if (status === false) {
+      // Preserve an invite session across sign-in / role / readiness.
+      const pendingSession = new URLSearchParams(location.search).get("sessionId");
+      if (pendingSession) {
+        sessionStorage.setItem("chronos_pending_session", pendingSession);
+      }
       navigate("/signin", { replace: true });
     }
-  }, [status, navigate]);
+  }, [status, navigate, location.search]);
 
   // Still verifying → render nothing (avoids flash of protected content)
   if (status === null) return null;

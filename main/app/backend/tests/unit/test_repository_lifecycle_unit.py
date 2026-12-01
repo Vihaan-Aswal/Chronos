@@ -12,7 +12,7 @@ def repo(mock_supabase: MockSupabaseClient):
 
 @pytest.mark.unit
 class TestSessionLifecycle:
-    def test_tenant_membership_uses_members_then_users(self, repo, mock_supabase):
+    def test_tenant_membership_uses_only_tenant_members(self, repo, mock_supabase):
         mock_supabase.table("tenant_members").insert(
             {"user_id": "u1", "tenant_id": "t1", "role": "student"}
         ).execute()
@@ -20,7 +20,8 @@ class TestSessionLifecycle:
             {"user_id": "u2", "tenant_id": "t1", "role": "student"}
         ).execute()
         assert repo.verify_tenant_membership("t1", "u1")["user_id"] == "u1"
-        assert repo.verify_tenant_membership("t1", "u2")["user_id"] == "u2"
+        # The legacy users fallback was removed; tenant_members is authoritative.
+        assert repo.verify_tenant_membership("t1", "u2") is None
         assert repo.verify_tenant_membership("t1", "ghost") is None
 
     def test_create_session_assigns_id_and_created_at(self, repo):
@@ -28,11 +29,11 @@ class TestSessionLifecycle:
         assert created["session_id"]
         assert created["created_at"]
 
-    def test_get_session_supports_id_column_and_tenant_scope(self, repo, mock_supabase):
+    def test_get_session_uses_session_id_and_tenant_scope(self, repo, mock_supabase):
         mock_supabase.table("sessions").insert(
-            {"id": "ses-id-only", "tenant_id": "t1", "teacher_id": "tech"}
+            {"session_id": "ses-id-only", "tenant_id": "t1", "teacher_id": "tech"}
         ).execute()
-        assert repo.get_session("ses-id-only")["id"] == "ses-id-only"
+        assert repo.get_session("ses-id-only")["session_id"] == "ses-id-only"
         assert repo.get_session("ses-id-only", tenant_id="t1") is not None
         assert repo.get_session("ses-id-only", tenant_id="other") is None
         assert repo.get_session("absent") is None
@@ -46,11 +47,12 @@ class TestSessionLifecycle:
         ended = repo.end_session("s1", "t1", "2026-08-20T11:00:00Z")
         assert ended["status"] == "ENDED"
 
-    def test_start_session_falls_back_to_id_column(self, repo, mock_supabase):
+    def test_start_session_requires_the_session_id_column(self, repo, mock_supabase):
         mock_supabase.table("sessions").insert(
             {"id": "s-id", "tenant_id": "t1", "status": "SCHEDULED"}
         ).execute()
-        assert repo.start_session("s-id", "t1", {}, "2026-08-20T10:00:00Z")["status"] == "ACTIVE"
+        with pytest.raises(ValueError):
+            repo.start_session("s-id", "t1", {}, "2026-08-20T10:00:00Z")
 
     def test_start_and_end_raise_for_unknown_session(self, repo):
         with pytest.raises(ValueError):
@@ -105,20 +107,25 @@ class TestEventStore:
 
         assert repo.append_event(Envelope())["event_id"] == "e-obj"
 
-    def test_append_event_falls_back_to_events_table(self, repo, monkeypatch):
+    def test_append_event_does_not_use_legacy_events_table(self, repo, monkeypatch):
         class Boom(Exception):
             pass
 
         original = repo.db.table
+        legacy_calls = []
 
         def table(name):
             if name == "session_events":
                 raise Boom("table unavailable")
+            if name == "events":
+                legacy_calls.append(name)
             return original(name)
 
         monkeypatch.setattr(repo.db, "table", table)
-        stored = repo.append_event({"event_id": "e-fallback", "session_id": "s1", "payload": {}})
-        assert stored["event_id"] == "e-fallback"
+        # There is no events fallback: a missing session_events table is fatal.
+        with pytest.raises(RuntimeError):
+            repo.append_event({"event_id": "e-fallback", "session_id": "s1", "payload": {}})
+        assert legacy_calls == []
 
     def test_append_event_raises_when_both_tables_fail(self, repo, monkeypatch):
         def table(_name):
@@ -150,6 +157,32 @@ class TestEventStore:
         assert repo.get_event_by_id("e2")["event_id"] == "e2"
         assert repo.get_event_by_id("ghost") is None
 
+    def test_observation_sample_skips_projection_reads_and_writes(self, repo, monkeypatch):
+        calls = {"read": 0, "write": 0}
+
+        def read_projection(*_args):
+            calls["read"] += 1
+            return None
+
+        def write_projection(*_args):
+            calls["write"] += 1
+            return {}
+
+        monkeypatch.setattr(repo, "get_participant_projection", read_projection)
+        monkeypatch.setattr(repo, "upsert_participant_projection", write_projection)
+
+        repo.append_event(
+            {
+                "event_id": "e-sample",
+                "session_id": "s1",
+                "participant_id": "u1",
+                "event_type": "OBSERVATION_SAMPLE",
+                "payload": {"usable": True},
+            }
+        )
+
+        assert calls == {"read": 0, "write": 0}
+
 
 @pytest.mark.unit
 class TestProjections:
@@ -168,13 +201,7 @@ class TestProjections:
         assert len(repo.list_finalized_windows("s1")) == 2
         assert len(repo.list_finalized_windows("s1", participant_id="u1")) == 1
 
-    def test_cases_resources_answers_and_summaries(self, repo):
-        case = repo.upsert_session_case({"session_id": "s1", "status": "OPEN", "priority": "URGENT"})
-        assert case["case_id"]
-        assert len(repo.list_session_cases("s1")) == 1
-        assert len(repo.list_session_cases("s1", status="OPEN")) == 1
-        assert repo.list_session_cases("s1", status="RESOLVED") == []
-
+    def test_resources_answers_and_summaries(self, repo):
         resource = repo.upsert_resource_projection({"session_id": "s1", "title": "Paper"})
         assert repo.get_resource_by_id(resource["resource_id"])["title"] == "Paper"
         assert len(repo.get_session_resources("s1")) == 1
@@ -321,7 +348,10 @@ class TestLegalHoldsAndDeletion:
         assert repo.purge_audit_logs_older_than(max_age_days=180) == 1
         assert repo.purge_consents_older_than(max_age_days=365) == 1
         assert repo.purge_participant_records("s1", "u1", "t1") >= 1
-        assert repo.purge_session_records("s1", "t1") >= 1
+        mock_supabase.table("session_summaries").insert(
+            {"session_id": "s1", "tenant_id": "t1"}
+        ).execute()
+        assert repo.purge_session_records("s1", "t1") == 1
 
     def test_rebuild_projections_returns_summary(self, repo):
         repo.append_event(

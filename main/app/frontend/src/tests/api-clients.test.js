@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
 import * as answers from "../api/answers.js";
 import * as identity from "../api/identity.js";
+import * as http from "../api/http.js";
 import * as liveness from "../api/liveness.js";
 import * as nudge from "../api/nudge.js";
 import * as presence from "../api/presence.js";
@@ -39,6 +40,41 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+});
+
+describe("http helper", () => {
+  it("builds auth headers from the session token and user fallback", () => {
+    expect(http.authHeaders({ "X-Test": "1" })).toEqual({ "X-Test": "1" });
+    sessionStorage.setItem("chronos_user", JSON.stringify({ token: "user-token" }));
+    expect(http.authHeaders()).toEqual({ Authorization: "Bearer user-token" });
+    sessionStorage.setItem("chronos_token", "direct-token");
+    expect(http.authHeaders({ "X-Test": "1" })).toEqual({
+      Authorization: "Bearer direct-token",
+      "X-Test": "1",
+    });
+  });
+
+  it("prefixes the backend base and keeps request options", async () => {
+    sessionStorage.setItem("chronos_token", "tok");
+    globalThis.fetch.mockResolvedValue(jsonResponse({ ok: true }));
+    const signal = new AbortController().signal;
+    await http.apiFetch("/session/s1/end", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+      signal,
+    });
+    expect(lastCall()[0]).toBe(`${BASE}/session/s1/end`);
+    expect(lastInit()).toMatchObject({
+      method: "POST",
+      body: "{}",
+      signal,
+      headers: { Authorization: "Bearer tok", "Content-Type": "application/json" },
+    });
+
+    await http.apiFetch("https://hms.example/token", { method: "POST" });
+    expect(lastCall()[0]).toBe("https://hms.example/token");
+  });
 });
 
 describe("ws-auth", () => {
@@ -275,13 +311,22 @@ describe("records client", () => {
   };
 
   it("lists teacher records", async () => {
+    sessionStorage.setItem("chronos_token", "tok");
     globalThis.fetch.mockResolvedValue(jsonResponse({ sessions: [{ id: 1 }] }));
     await expect(records.listRecords("t 1")).resolves.toEqual([{ id: 1 }]);
     expect(lastCall()[0]).toBe(`${BASE}/session/analytics/list?teacher_id=t%201`);
+    expect(lastInit().headers.Authorization).toBe("Bearer tok");
     globalThis.fetch.mockResolvedValue(jsonResponse({}));
     await expect(records.listRecords("t1")).resolves.toEqual([]);
     globalThis.fetch.mockResolvedValue({ ok: false, status: 500 });
     await expect(records.listRecords("t1")).rejects.toThrow(/Failed to load records/);
+  });
+
+  it("loads a record with the bearer token", async () => {
+    sessionStorage.setItem("chronos_token", "tok");
+    globalThis.fetch.mockResolvedValue(jsonResponse({ exists: true, analytics: [analytics] }));
+    await records.loadRecord("s1");
+    expect(lastInit().headers.Authorization).toBe("Bearer tok");
   });
 
   it("normalises a stored analytics record", async () => {

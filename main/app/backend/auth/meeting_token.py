@@ -37,10 +37,6 @@ class MeetingTokenService:
         # 1. Fetch and verify session
         session_res = self.db.table("sessions").select("*").eq("session_id", session_id).execute()
         if not session_res.data:
-            # Fallback check if stored by "id" instead of "session_id"
-            session_res = self.db.table("sessions").select("*").eq("id", session_id).execute()
-
-        if not session_res.data:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Session '{session_id}' not found",
@@ -117,22 +113,11 @@ class MeetingTokenService:
                     .execute()
                 )
                 if not member_res.data:
-                    # Also check legacy users table
-                    user_res = (
-                        self.db.table("users")
-                        .select("*")
-                        .eq("user_id", auth.user_id)
-                        .execute()
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="Access denied: User is not an eligible participant for this session",
                     )
-                    if user_res.data and user_res.data[0].get("tenant_id") == session_tenant:
-                        resolved_role = SessionParticipantRole.STUDENT.value
-                    else:
-                        raise HTTPException(
-                            status_code=status.HTTP_403_FORBIDDEN,
-                            detail="Access denied: User is not an eligible participant for this session",
-                        )
-                else:
-                    resolved_role = SessionParticipantRole.STUDENT.value
+                resolved_role = SessionParticipantRole.STUDENT.value
             else:
                 participant = part_res.data[0]
                 if participant.get("status") in ("BLOCKED", "REMOVED", "DECLINED"):

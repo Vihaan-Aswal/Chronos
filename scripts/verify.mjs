@@ -28,7 +28,7 @@ function pythonPath() {
 
 const steps = {
   backend: [
-    [pythonPath(), ["-m", "pytest", "-m", "not integration and not load", "-q",
+    [pythonPath(), ["-m", "pytest", "-m", "not load", "-q",
       "--cov=.", "--cov-report=term", "--cov-report=xml", "--cov-report=json", "--cov-fail-under=80"], backend],
   ],
   build: [

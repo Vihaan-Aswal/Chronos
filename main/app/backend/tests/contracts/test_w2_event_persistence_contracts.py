@@ -547,7 +547,13 @@ class TestW2DomainContractsAndPersistence:
         assert "session_events" in fwd_sql
         assert "participant_projections" in fwd_sql
         assert "finalized_windows" in fwd_sql
-        assert "prevent_session_event_modification" in fwd_sql
+        assert "report_read_models" in fwd_sql
+        assert "report JSONB" in fwd_sql
+        # The blanket DELETE trigger was replaced by the documented maintenance
+        # rule so GDPR/DSR erasure can actually delete events.
+        assert "CREATE TRIGGER trg_session_events_append_only" not in fwd_sql
+        assert "DROP TRIGGER IF EXISTS trg_session_events_append_only" in fwd_sql
+        assert "CREATE OR REPLACE FUNCTION prevent_session_event_modification" not in fwd_sql
 
         assert "DROP TABLE IF EXISTS session_events" in rollback_sql
         assert "DROP TABLE IF EXISTS participant_projections" in rollback_sql

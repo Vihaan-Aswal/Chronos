@@ -5,6 +5,7 @@ import { useState, useRef, useEffect, useCallback } from "react";
 
 import useTeacherWebSocket from "../hooks/use-teacher-websocket";
 import useClassroomSimulator, {
+  canRunClassroomSimulator,
   isSimulatedStudentId,
 } from "../hooks/use-classroom-simulator.js";
 import HMSMeeting from "../meeting/hms-meeting.jsx";
@@ -28,13 +29,16 @@ import {
   fetchSessionCases,
 } from "../api/teacher-actions.js";
 import { triggerLiveness } from "../api/liveness.js";
+import { apiFetch } from "../api/http.js";
 import "../styles/app-system.css";
 import "../styles/readiness.css";
 import "../styles/room.css";
 
+const END_SESSION_TIMEOUT_MS = 5000;
+
 export default function TeacherPage() {
   const location = useLocation();
-  const [params] = useSearchParams();
+  const [params, setParams] = useSearchParams();
 
   let user = location.state?.user;
   if (!user) {
@@ -46,7 +50,10 @@ export default function TeacherPage() {
     }
   }
 
-  const sessionId = params.get("sessionId") || "default-session";
+  const sessionIdFromUrl = params.get("sessionId");
+  const [sessionId, setSessionId] = useState(
+    sessionIdFromUrl || "default-session",
+  );
   const userName = user?.email || "Teacher";
   const teacherId = user?.id || "";
   const readinessCompleted = location.state?.readinessCompleted === true;
@@ -54,6 +61,7 @@ export default function TeacherPage() {
   // Dev-only design fixture: ?preview=live opens the live shell without a camera.
   // Production builds fold import.meta.env.DEV to false, so this never ships.
   const previewLive = import.meta.env.DEV && params.get("preview") === "live";
+  const simulatorAvailable = canRunClassroomSimulator();
   const [inMeeting, setInMeeting] = useState(previewLive);
   const [sessionEnded, setSessionEnded] = useState(false);
   const [showReport, setShowReport] = useState(false);
@@ -98,7 +106,7 @@ export default function TeacherPage() {
     const t = setTimeout(() => setShowDisconnect(targetVisible), delay);
     return () => clearTimeout(t);
   }, [inMeeting, connected]);
-  useClassroomSimulator(sessionId, inMeeting && simulateClassroom);
+  useClassroomSimulator(sessionId, inMeeting && simulateClassroom && simulatorAvailable);
 
   // Fetch the server's initial triage cases for this session.
   useEffect(() => {
@@ -409,6 +417,59 @@ export default function TeacherPage() {
     setInMeeting(true);
   }, []);
 
+  // A teacher joining without an invite link has no durable session row, so
+  // telemetry and the end-of-class report would land on "default-session".
+  // Bootstrap a real session; if that fails, keep the legacy fallback.
+  useEffect(() => {
+    if (!inMeeting || sessionIdFromUrl || previewLive) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const created = await apiFetch("/session/create", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ title: "Live class" }),
+        });
+        if (!created.ok) return;
+        const { session } = await created.json();
+        const newSessionId = session?.session_id;
+        if (!newSessionId) return;
+        const started = await apiFetch(
+          `/session/${encodeURIComponent(newSessionId)}/start`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({}),
+          },
+        );
+        if (!started.ok) {
+          // Close the draft so a failed start does not leave an orphan row.
+          await apiFetch(`/session/${encodeURIComponent(newSessionId)}/end`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({}),
+          }).catch(() => {});
+          return;
+        }
+        if (cancelled) return;
+        setSessionId(newSessionId);
+        setParams(
+          (prev) => {
+            const next = new URLSearchParams(prev);
+            next.set("sessionId", newSessionId);
+            return next;
+          },
+          { replace: true },
+        );
+      } catch {
+        // Network or schema unavailable: stay on default-session.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [inMeeting, sessionIdFromUrl, previewLive, setParams]);
+
   const closeRail = useCallback(() => {
     setRailOpen(false);
     window.setTimeout(() => {
@@ -452,17 +513,14 @@ export default function TeacherPage() {
     const next = classContextMode === "class" ? "exam" : "class";
     setClassContextMode(next);
     try {
-      const res = await fetch(
-        `${import.meta.env.VITE_BACKEND_URL || "http://localhost:8000"}/session/set-class-context`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            session_id: sessionId,
-            context: next,
-          }),
-        },
-      );
+      const res = await apiFetch("/session/set-class-context", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          session_id: sessionId,
+          context: next,
+        }),
+      });
       if (!res.ok) {
         setClassContextMode(next === "exam" ? "class" : "exam");
         console.error("Failed to set class context");
@@ -477,17 +535,14 @@ export default function TeacherPage() {
     const newMode = !strictMode;
     setStrictMode(newMode);
     try {
-      const res = await fetch(
-        `${import.meta.env.VITE_BACKEND_URL || "http://localhost:8000"}/session/set-mode`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            session_id: sessionId,
-            mode: newMode ? "strict" : "normal",
-          }),
-        },
-      );
+      const res = await apiFetch("/session/set-mode", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          session_id: sessionId,
+          mode: newMode ? "strict" : "normal",
+        }),
+      });
       if (!res.ok) {
         setStrictMode(!newMode);
         console.error("Failed to set session mode");
@@ -548,6 +603,7 @@ export default function TeacherPage() {
           time: new Date(snapshot.timestamp).toLocaleTimeString(),
           percentage: Math.round(confusionPercentage),
           studentCount: confusedCount,
+          student_count: confusedCount,
           timestamp: snapshot.timestamp,
           totalStudents: studentIds.length,
         });
@@ -647,7 +703,36 @@ export default function TeacherPage() {
     return atRisk;
   }
 
-  const handleLeaveMeeting = () => {
+  const handleLeaveMeeting = async () => {
+    let timeoutId = null;
+    try {
+      if (sessionId && sessionId !== "default-session") {
+        const controller = new AbortController();
+        const timeout = new Promise((_, reject) => {
+          timeoutId = setTimeout(() => {
+            controller.abort();
+            reject(new Error("End session request timed out"));
+          }, END_SESSION_TIMEOUT_MS);
+        });
+        const res = await Promise.race([
+          apiFetch(`/session/${encodeURIComponent(sessionId)}/end`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({}),
+            signal: controller.signal,
+          }),
+          timeout,
+        ]);
+        if (!res.ok) {
+          console.error("Failed to end the session on the server:", res.status);
+        }
+      }
+    } catch (err) {
+      console.error("Failed to end the session on the server:", err);
+    } finally {
+      if (timeoutId) clearTimeout(timeoutId);
+    }
+
     setSessionEnded(true);
     setInMeeting(false);
     setSimulateClassroom(false);
@@ -772,26 +857,23 @@ export default function TeacherPage() {
 
   const handleSaveReport = async () => {
     if (!sessionData) throw new Error("No session record to save.");
-    const response = await fetch(
-      `${import.meta.env.VITE_BACKEND_URL}/session/save-analytics`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          session_id: sessionData.sessionId,
-          teacher_id: sessionData.teacherId,
-          start_time: sessionData.startTime,
-          end_time: sessionData.endTime,
-          duration_minutes: sessionData.duration,
-          avg_engagement_score: sessionData.avgScore,
-          total_students: sessionData.totalStudents,
-          tpi: sessionData.tpi,
-          metrics_timeline: metricsHistoryRef.current,
-          confusion_hotspots: sessionData.confusionHotspots,
-          at_risk_students: sessionData.atRiskStudents,
-        }),
-      },
-    );
+    const response = await apiFetch("/session/save-analytics", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        session_id: sessionData.sessionId,
+        teacher_id: sessionData.teacherId,
+        start_time: sessionData.startTime,
+        end_time: sessionData.endTime,
+        duration_minutes: sessionData.duration,
+        avg_engagement_score: sessionData.avgScore,
+        total_students: sessionData.totalStudents,
+        tpi: sessionData.tpi,
+        metrics_timeline: metricsHistoryRef.current,
+        confusion_hotspots: sessionData.confusionHotspots,
+        at_risk_students: sessionData.atRiskStudents,
+      }),
+    });
     if (!response.ok) {
       throw new Error(`Failed to save record: ${response.status}`);
     }
@@ -931,6 +1013,7 @@ export default function TeacherPage() {
             onToggleStrictMode={handleToggleStrictMode}
             simulateClassroom={simulateClassroom}
             onToggleSimulate={() => setSimulateClassroom((v) => !v)}
+            simulateAvailable={simulatorAvailable}
             livenessLoading={livenessLoading}
             onCheckEngagement={handleCheckEngagement}
             onOpenAssessment={() => setShowAssessmentModal(true)}
@@ -959,6 +1042,7 @@ export default function TeacherPage() {
             <main className="room-stage">
               <div className="room-stage-shell">
                 <HMSMeeting
+                  sessionId={sessionId}
                   userName={userName}
                   role="host"
                   onLeave={handleLeaveMeeting}

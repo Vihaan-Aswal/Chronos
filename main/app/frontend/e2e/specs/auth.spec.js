@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { mockSupabaseSignIn, seedSession, FAKE_USER } from "../helpers.js";
+import { mockSupabaseSignIn, FAKE_USER } from "../helpers.js";
 
 test.describe("auth", () => {
   test("guarded route sends a signed-out visitor to sign in", async ({ page }) => {
@@ -52,8 +52,20 @@ test.describe("auth", () => {
   });
 
   test("role choice stores the role and continues", async ({ page }) => {
-    await seedSession(page, { role: null });
-    await page.goto("/choose-role");
+    await mockSupabaseSignIn(page, { ok: true });
+    await page.route(/\/auth\/role$/, (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ status: "success", role: "teacher" }),
+      }),
+    );
+    await page.goto("/signin?motion=off");
+    await page.locator("#email").fill(FAKE_USER.email);
+    await page.locator("#password").fill("password123");
+    await page.getByRole("button", { name: /^sign in$/i }).click();
+    await expect(page).toHaveURL(/\/choose-role$/);
+
     await page.getByRole("button", { name: /continue as teacher/i }).click();
     await expect(page).toHaveURL(/\/readiness$/);
     expect(await page.evaluate(() => sessionStorage.getItem("chronos_role"))).toBe(

@@ -4,6 +4,7 @@ Workstream W8: Timeline-Led Reports and Exports
 Specification: HACKATHON_PRD.md, LOGIC_AND_EVENT_SPEC.md, PRIVACY_DATA_MODEL.md
 """
 from __future__ import annotations
+import math
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 import uuid
@@ -44,6 +45,7 @@ class ReportEngine:
         events: List[Dict[str, Any]],
         resources: Optional[List[Dict[str, Any]]] = None,
         submissions: Optional[List[Dict[str, Any]]] = None,
+        participants: Optional[List[Dict[str, Any]]] = None,
     ) -> ReportReadModel:
         session_id = session.get("session_id") or session.get("id") or "unknown-session"
         tenant_id = session.get("tenant_id") or "default-tenant"
@@ -113,9 +115,31 @@ class ReportEngine:
                 duration_sec = 0.0
 
         duration_min = round(duration_sec / 60.0, 2)
-        total_parts = len(participant_ids)
+
+        # Admitted roster: the denominator for expected coverage. Events alone
+        # cannot reveal a participant who produced no events at all.
+        roster_ids = {
+            str(p.get("user_id") or p.get("participant_id"))
+            for p in (participants or [])
+            if (p.get("user_id") or p.get("participant_id"))
+            and (p.get("role") or "student") != "teacher"
+        }
+        if not roster_ids:
+            roster_ids = set(participant_ids)
+
+        event_participant_ids = set(participant_ids)
+        all_participant_ids = sorted(roster_ids | event_participant_ids)
+        silent_roster_ids = roster_ids - event_participant_ids
+
+        total_parts = len(all_participant_ids)
         sim_parts = len(simulated_pids)
         live_parts = total_parts - sim_parts
+
+        window_duration_sec = 10.0 if is_demo else 60.0
+        expected_segments_per_window = 10 if is_demo else 12
+        session_window_count = max(
+            0, int(math.ceil(duration_sec / window_duration_sec))
+        )
 
         overview = SessionOverview(
             session_id=session_id,
@@ -138,26 +162,20 @@ class ReportEngine:
         )
 
         # 4. Observation Coverage & Window Finalizations
-        total_expected_windows = 0
         total_eval_windows = 0
         valid_clean = 0
         valid_warning = 0
         no_data_win = 0
         total_usable_seg = 0
-        total_expected_seg = 0
 
-        window_events: List[Dict[str, Any]] = []
         attention_timeline: List[Dict[str, Any]] = []
         cue_exposure_total = 0.0
 
         for evt in sorted_events:
             if evt.get("event_type") == "WINDOW_FINALIZED":
                 payload = evt.get("payload") or {}
-                window_events.append(evt)
                 total_eval_windows += 1
-                exp_seg = payload.get("expected_segments", 12 if not is_demo else 10)
                 use_seg = payload.get("usable_segments", 0)
-                total_expected_seg += exp_seg
                 total_usable_seg += use_seg
 
                 obs_st = payload.get("observation_state", "VALID")
@@ -186,10 +204,15 @@ class ReportEngine:
                     "technical_reasons": payload.get("technical_reasons", []),
                 })
 
-        total_expected_windows = total_eval_windows
+        total_expected_windows = max(
+            total_eval_windows, len(roster_ids) * session_window_count
+        )
+        total_expected_segments = (
+            total_expected_windows * expected_segments_per_window
+        )
         overall_coverage = (
-            round(total_usable_seg / max(total_expected_seg, 1), 2)
-            if total_expected_seg > 0
+            round(total_usable_seg / total_expected_segments, 2)
+            if total_expected_segments > 0
             else 1.0
         )
 
@@ -201,15 +224,16 @@ class ReportEngine:
             no_data_windows=no_data_win,
             overall_coverage_ratio=overall_coverage,
             total_usable_segments=total_usable_seg,
-            total_expected_segments=total_expected_seg,
-            is_sufficient_for_interpretation=overall_coverage >= 0.75 or total_eval_windows == 0,
+            total_expected_segments=total_expected_segments,
+            is_sufficient_for_interpretation=overall_coverage >= 0.75,
         )
 
         # 5. Technical Uncertainty & NO_DATA Breakdown
         tech_reasons_count: Dict[str, int] = {}
         tech_episodes: List[Dict[str, Any]] = []
         affected_tech_pids: set[str] = set()
-        total_no_data_sec = 0.0
+        no_data_sec_by_pid: Dict[str, float] = {}
+        no_data_windows_by_pid: Dict[str, int] = {}
         cam_unavail_sec = 0.0
         net_degraded_sec = 0.0
         qual_insuff_sec = 0.0
@@ -235,7 +259,8 @@ class ReportEngine:
             elif etype == "NO_DATA_EXITED":
                 dur_ms = payload.get("duration_ms", 0)
                 dur_s = dur_ms / 1000.0
-                total_no_data_sec += dur_s
+                if pid:
+                    no_data_sec_by_pid[pid] = no_data_sec_by_pid.get(pid, 0.0) + dur_s
                 tech_episodes.append({
                     "type": "NO_DATA_EXITED",
                     "participant_id": pid,
@@ -260,6 +285,21 @@ class ReportEngine:
                     tech_reasons_count[tr] = tech_reasons_count.get(tr, 0) + 1
                     if pid:
                         affected_tech_pids.add(pid)
+                if pid and (
+                    payload.get("observation_state") == "NO_DATA"
+                    or payload.get("classification") == "NOT_EVALUATED"
+                ):
+                    no_data_windows_by_pid[pid] = (
+                        no_data_windows_by_pid.get(pid, 0) + 1
+                    )
+
+        per_pid_no_data_sec: Dict[str, float] = {}
+        for pid in set(roster_ids) | set(participant_ids):
+            duration = no_data_sec_by_pid.get(pid, 0.0)
+            if duration == 0.0 and no_data_windows_by_pid.get(pid):
+                duration = no_data_windows_by_pid[pid] * window_duration_sec
+            per_pid_no_data_sec[pid] = duration
+        total_no_data_sec = sum(per_pid_no_data_sec.values())
 
         for r, cnt in tech_reasons_count.items():
             est_sec = cnt * (5.0 if not is_demo else 1.0)
@@ -284,7 +324,7 @@ class ReportEngine:
         pat_dist = {"STABLE": 0, "VARIABLE": 0, "SUSTAINED_CONCERN": 0, "UNKNOWN": 0}
         per_part_projections: Dict[str, Dict[str, Any]] = {}
 
-        for pid in participant_ids:
+        for pid in all_participant_ids:
             proj = ProjectionEngine.build_participant_projection(sorted_events, pid, session_id)
             per_part_projections[pid] = proj
             pat = proj.get("attention_pattern", "UNKNOWN")
@@ -336,7 +376,7 @@ class ReportEngine:
 
 
         if total_id_checks == 0:
-            id_breakdown["NOT_REQUESTED"] = len(participant_ids)
+            id_breakdown["NOT_REQUESTED"] = len(all_participant_ids)
 
         identity_summary = IdentityOutcomesSummary(
             total_checks=total_id_checks,
@@ -652,17 +692,22 @@ class ReportEngine:
         # 15. Review Prioritization (Evidence-Led Ranking)
         review_items: List[ReviewPrioritizationItem] = []
 
-        for pid in sorted(list(participant_ids)):
+        for pid in all_participant_ids:
             proj = per_part_projections.get(pid, {})
             is_sim = pid in simulated_pids
+            is_silent = pid in silent_roster_ids
             disp_name = f"Learner {pid[:8]}" if not is_sim else f"Simulated Learner {pid[:8]}"
             w_streak = proj.get("warning_streak", 0)
             c_streak = proj.get("clean_streak", 0)
-            cov_rat = proj.get("coverage_ratio", 1.0)
+            cov_rat = 0.0 if is_silent else proj.get("coverage_ratio", 1.0)
             id_st = proj.get("identity_state", "NOT_REQUESTED")
             ap_st = proj.get("active_presence_state", "NOT_REQUESTED")
             case_st = proj.get("case_state", "NONE")
-            tech_rs = proj.get("technical_reasons", [])
+            tech_rs = (
+                ["NO_OBSERVATION_DATA"]
+                if is_silent
+                else proj.get("technical_reasons", [])
+            )
             ctx_cnt = proj.get("student_context_count", 0)
             act_cnt = proj.get("teacher_action_count", 0)
 
@@ -674,6 +719,11 @@ class ReportEngine:
             evidence_reasons: List[str] = []
             priority = ReviewPriorityLevel.STABLE
             primary_cat = "GENERAL"
+
+            if is_silent:
+                evidence_reasons.append(
+                    "No observation data was received for this admitted participant."
+                )
 
             if w_streak >= 3:
                 priority = ReviewPriorityLevel.ACTION_REQUIRED
@@ -742,7 +792,7 @@ class ReportEngine:
                     warning_streak=w_streak,
                     clean_streak=c_streak,
                     coverage_ratio=cov_rat,
-                    no_data_duration_sec=total_no_data_sec,
+                    no_data_duration_sec=per_pid_no_data_sec.get(pid, 0.0),
                     identity_state=id_st,
                     active_presence_state=ap_st,
                     student_context_count=ctx_cnt,
@@ -764,8 +814,9 @@ class ReportEngine:
 
         # 16. Participant Drilldowns Dossier
         drilldowns: Dict[str, ParticipantDrilldown] = {}
-        for pid in participant_ids:
+        for pid in all_participant_ids:
             proj = per_part_projections.get(pid, {})
+            is_silent = pid in silent_roster_ids
             p_windows = [w for w in attention_timeline if w.get("participant_id") == pid]
             p_browser = [b for b in browser_intervals if b.get("participant_id") == pid]
             p_presence = [p for p in ap_challenges if p.get("participant_id") == pid]
@@ -780,10 +831,10 @@ class ReportEngine:
                 participant_id=pid,
                 display_name=f"Learner {pid[:8]}" if not pid in simulated_pids else f"Simulated {pid[:8]}",
                 is_simulated=pid in simulated_pids,
-                observation_state=proj.get("observation_state", "OBSERVABLE"),
+                observation_state="NO_DATA" if is_silent else proj.get("observation_state", "OBSERVABLE"),
                 attention_pattern=proj.get("attention_pattern", "UNKNOWN"),
-                coverage_ratio=proj.get("coverage_ratio", 1.0),
-                no_data_duration_sec=total_no_data_sec,
+                coverage_ratio=0.0 if is_silent else proj.get("coverage_ratio", 1.0),
+                no_data_duration_sec=per_pid_no_data_sec.get(pid, 0.0),
                 warning_streak=proj.get("warning_streak", 0),
                 clean_streak=proj.get("clean_streak", 0),
                 identity_state=proj.get("identity_state", "NOT_REQUESTED"),
@@ -791,7 +842,11 @@ class ReportEngine:
                 browser_context_state=proj.get("browser_context", "NO_ACTIVE_EVENT"),
                 case_state=proj.get("case_state", "NONE"),
                 active_reason_codes=proj.get("active_reason_codes", []),
-                technical_reasons=proj.get("technical_reasons", []),
+                technical_reasons=(
+                    ["NO_OBSERVATION_DATA"]
+                    if is_silent
+                    else proj.get("technical_reasons", [])
+                ),
                 windows=p_windows,
                 browser_intervals=p_browser,
                 active_presence_history=p_presence,

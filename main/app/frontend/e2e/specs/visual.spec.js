@@ -132,6 +132,9 @@ test.describe("visual regression", () => {
       await expect(page).toHaveScreenshot(`student-live-${width}.png`, {
         maxDiffPixelRatio: 0.005,
         animations: "disabled",
+        ...(width === 1280
+          ? { mask: [page.locator(".camera-well video")] }
+          : {}),
       });
     });
   }

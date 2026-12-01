@@ -30,6 +30,8 @@ beforeEach(() => {
   vi.clearAllMocks();
   hms.connected = false;
   hms.peers = [];
+  sessionStorage.clear();
+  sessionStorage.setItem("chronos_token", "tok");
   globalThis.fetch = vi.fn().mockResolvedValue(tokenResponse);
 });
 
@@ -45,12 +47,90 @@ describe("hms meeting", () => {
     await waitFor(() => expect(actions.join).toHaveBeenCalledWith(expect.objectContaining({ userName: "Ada", authToken: "hms-token" })));
     expect(globalThis.fetch).toHaveBeenCalledWith(
       expect.stringContaining("/hms-token"),
-      expect.objectContaining({ method: "POST" }),
+      expect.objectContaining({
+        method: "POST",
+        headers: expect.objectContaining({ Authorization: "Bearer tok" }),
+      }),
     );
 
     hms.connected = true;
     rerender(<HMSMeeting userName="Ada" role="host" />);
     expect(await screen.findByRole("group", { name: /Room controls/i })).toBeInTheDocument();
+  });
+
+  it("uses the authenticated meeting-token endpoint for a real session", async () => {
+    render(<HMSMeeting sessionId="ses-1" userName="Ada" role="host" />);
+    await waitFor(() => expect(actions.join).toHaveBeenCalled());
+
+    expect(globalThis.fetch).toHaveBeenCalledWith(
+      "http://localhost:8000/session/ses-1/meeting-token",
+      expect.objectContaining({
+        method: "POST",
+        headers: expect.objectContaining({ Authorization: "Bearer tok" }),
+      }),
+    );
+    expect(actions.join).toHaveBeenCalledWith(
+      expect.objectContaining({ authToken: "hms-token" }),
+    );
+  });
+
+  it("admits a real-session guest before requesting the meeting token", async () => {
+    render(<HMSMeeting sessionId="ses-1" userName="Ada" role="guest" />);
+    await waitFor(() => expect(actions.join).toHaveBeenCalled());
+
+    const admissionCall = globalThis.fetch.mock.calls.find(([url]) =>
+      String(url).includes("/session/ses-1/admission"),
+    );
+    const tokenCall = globalThis.fetch.mock.calls.find(([url]) =>
+      String(url).includes("/session/ses-1/meeting-token"),
+    );
+
+    expect(admissionCall[0]).toBe("http://localhost:8000/session/ses-1/admission");
+    expect(admissionCall[1]).toEqual(
+      expect.objectContaining({
+        method: "POST",
+        headers: expect.objectContaining({ Authorization: "Bearer tok" }),
+        body: "{}",
+      }),
+    );
+    expect(tokenCall[0]).toBe("http://localhost:8000/session/ses-1/meeting-token");
+    expect(tokenCall[1]).toEqual(
+      expect.objectContaining({
+        method: "POST",
+        headers: expect.objectContaining({ Authorization: "Bearer tok" }),
+      }),
+    );
+    expect(admissionCall[1].headers.Authorization).toBe("Bearer tok");
+    expect(tokenCall[1].headers.Authorization).toBe("Bearer tok");
+    expect(globalThis.fetch.mock.invocationCallOrder[0]).toBeLessThan(
+      globalThis.fetch.mock.invocationCallOrder[1],
+    );
+  });
+
+  it("does not request a meeting token when admission fails", async () => {
+    globalThis.fetch = vi.fn((url) => {
+      if (String(url).includes("/admission")) {
+        return Promise.resolve({
+          ok: false,
+          json: async () => ({ detail: "You are not admitted to this session" }),
+        });
+      }
+      return Promise.resolve(tokenResponse);
+    });
+    const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    render(<HMSMeeting sessionId="ses-1" userName="Ada" role="guest" />);
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      /not admitted to this session/i,
+    );
+    expect(
+      globalThis.fetch.mock.calls.some(([url]) =>
+        String(url).includes("/meeting-token"),
+      ),
+    ).toBe(false);
+    expect(actions.join).not.toHaveBeenCalled();
+    consoleSpy.mockRestore();
   });
 
   it("toggles audio and video and leaves the room", async () => {

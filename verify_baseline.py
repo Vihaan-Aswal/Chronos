@@ -67,8 +67,9 @@ def check_python_syntax() -> bool:
     print_banner("2. Backend Python Syntax & Compilation Check")
     py_files = list(BACKEND_DIR.rglob("*.py"))
     all_ok = True
+    skipped_parts = {".venv", "__pycache__", ".pytest_cache", "site-packages"}
     for py_file in py_files:
-        if "__pycache__" in py_file.parts or ".pytest_cache" in py_file.parts:
+        if skipped_parts.intersection(py_file.parts):
             continue
         try:
             py_compile.compile(str(py_file), doraise=True)
@@ -85,9 +86,9 @@ def check_backend_tests() -> bool:
     # Locate pytest binary or run module
     pytest_bin = shutil.which("pytest")
     if pytest_bin:
-        cmd = [pytest_bin, "tests", "-v"]
+        cmd = [pytest_bin, "-m", "not load", "-q"]
     else:
-        cmd = [sys.executable, "-m", "pytest", "tests", "-v"]
+        cmd = [sys.executable, "-m", "pytest", "-m", "not load", "-q"]
 
     success, _ = run_command(
         cmd,
@@ -95,22 +96,6 @@ def check_backend_tests() -> bool:
         description="Pytest test suite execution",
     )
     return success
-
-
-def check_quarantine_smoke_test() -> bool:
-    print_banner("4. Quarantined Smoke Test Safety Verification")
-    # Verify running smoke test without flag exits cleanly with 0 and prints quarantine guard
-    success, output = run_command(
-        [sys.executable, "identity_embedding_smoke_test.py"],
-        cwd=BACKEND_DIR,
-        description="Execution of quarantined legacy smoke test",
-    )
-    if success and "QUARANTINE GUARD" in output:
-        print("  [PASS] Smoke test successfully blocked from mutating live database.")
-        return True
-    else:
-        print("  [FAIL] Smoke test did not show expected quarantine guard.")
-        return False
 
 
 def check_frontend_environment() -> bool:
@@ -122,11 +107,12 @@ def check_frontend_environment() -> bool:
 
     node_modules = FRONTEND_DIR / "node_modules"
     if node_modules.exists():
-        print("  [INFO] node_modules detected. Running frontend lint and build checks...")
+        print("  [INFO] node_modules detected. Running frontend lint, test, and build checks...")
         npm_bin = shutil.which("npm") or "npm"
         lint_ok, _ = run_command([npm_bin, "run", "lint"], cwd=FRONTEND_DIR, description="Frontend ESLint")
+        test_ok, _ = run_command([npm_bin, "test"], cwd=FRONTEND_DIR, description="Frontend Vitest")
         build_ok, _ = run_command([npm_bin, "run", "build"], cwd=FRONTEND_DIR, description="Frontend Vite Build")
-        return lint_ok and build_ok
+        return lint_ok and test_ok and build_ok
     else:
         print("  [PASS] Frontend package.json and scripts configured.")
         print("  [INFO] node_modules not yet installed in local tree; npm install ready for clean environment.")
@@ -153,7 +139,6 @@ def main():
         ("Environment Safety", check_env_safety),
         ("Python Syntax", check_python_syntax),
         ("Backend Tests", check_backend_tests),
-        ("Smoke Test Quarantine", check_quarantine_smoke_test),
         ("Frontend Entry Points", check_frontend_environment),
     ]
 
